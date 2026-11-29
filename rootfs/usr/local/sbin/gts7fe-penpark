@@ -1,0 +1,107 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""SM-T733: move GNOME's idea of the S Pen to mid-screen once the pen has left.
+
+Mutter 48 keeps a tablet tool's last position after it leaves range and picks
+that spot again on later redraws, so a taskbar icon stays or becomes hovered.
+After the pen has been away for a moment, send one hover at the middle of the
+screen and lift it, by writing events into the pen's own input device.
+"""
+import fcntl
+import glob
+import os
+import select
+import struct
+import sys
+import time
+
+EVENT = struct.Struct("llHHi")
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+ABS_X, ABS_Y, ABS_DISTANCE = 0, 1, 25
+TOOLS = (320, 321)                      # BTN_TOOL_PEN, BTN_TOOL_RUBBER
+DELAY = 0.3                             # the pen must stay away this long
+
+
+def find_pen():
+    for path in glob.glob("/sys/class/input/event*"):
+        with open(path + "/device/name") as f:
+            if f.read().strip() == "Wacom W9021 S Pen":
+                return "/dev/input/" + os.path.basename(path)
+    return None
+
+
+def maximum(fd, axis):
+    info = bytearray(24)
+    fcntl.ioctl(fd, 0x80184540 + axis, info)      # EVIOCGABS(axis)
+    return struct.unpack("6i", info)[2]
+
+
+class Parker:
+    """Decides when to park. `feed` takes (type, code, value); `due` says when."""
+
+    def __init__(self):
+        self.deadline = None
+        self.tool = TOOLS[0]
+        self.own = []                   # our own events still to come back
+
+    def feed(self, etype, code, value, now):
+        if etype != EV_KEY or code not in TOOLS:
+            return
+        if self.own and self.own[0] == (code, value):
+            self.own.pop(0)
+        elif value:
+            self.deadline = None
+        else:
+            self.tool, self.deadline = code, now + DELAY
+
+    def due(self, now):
+        if self.deadline is None or now < self.deadline:
+            return False
+        self.deadline = None
+        self.own = [(self.tool, 1), (self.tool, 0)]
+        return True
+
+
+def park_events(tool, x, y, distance):
+    arrive = [(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y), (EV_ABS, ABS_DISTANCE, distance),
+              (EV_KEY, tool, 1), (EV_SYN, 0, 0)]
+    leave = [(EV_ABS, ABS_DISTANCE, 0), (EV_KEY, tool, 0), (EV_SYN, 0, 0)]
+    return arrive, leave
+
+
+def send(fd, events):
+    os.write(fd, b"".join(EVENT.pack(0, 0, *e) for e in events))
+
+
+def main():
+    path = find_pen()
+    if not path:
+        sys.exit("S Pen input device not found")
+    fd = os.open(path, os.O_RDWR)
+    x, y, height = maximum(fd, ABS_X) // 2, maximum(fd, ABS_Y) // 2, maximum(fd, ABS_DISTANCE)
+    parker = Parker()
+    while True:
+        wait = None if parker.deadline is None else max(0.0, parker.deadline - time.monotonic())
+        if select.select([fd], [], [], wait)[0]:
+            data = os.read(fd, EVENT.size * 64)
+            for offset in range(0, len(data), EVENT.size):
+                parker.feed(*EVENT.unpack_from(data, offset)[2:], time.monotonic())
+        if parker.due(time.monotonic()):
+            arrive, leave = park_events(parker.tool, x, y, height)
+            send(fd, arrive)
+            time.sleep(0.03)
+            send(fd, leave)
+            if "--verbose" in sys.argv:
+                print("parked the pen at mid-screen", flush=True)
+
+
+if __name__ == "__main__":
+    if "--once" in sys.argv:            # test: park immediately and exit
+        fd = os.open(find_pen(), os.O_RDWR)
+        arrive, leave = park_events(TOOLS[0], maximum(fd, ABS_X) // 2, maximum(fd, ABS_Y) // 2,
+                                    maximum(fd, ABS_DISTANCE))
+        send(fd, arrive)
+        time.sleep(0.03)
+        send(fd, leave)
+    else:
+        main()

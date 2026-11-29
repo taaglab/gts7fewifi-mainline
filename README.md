@@ -24,7 +24,7 @@ TWRP, then Anthony Karantonis's Debian 13 on the 5.4 kernel, then this mainline 
 |---|---|
 | Display | GNOME on the boot loader's framebuffer (simpledrm) with Adreno acceleration; auto-rotate |
 | Brightness | Hardware backlight through GNOME's slider; the level survives screen off and reboot. Automatic brightness and sleep with the new power-button script not yet tested |
-| Touch, S Pen | Working |
+| Touch, S Pen | Working. A GNOME 48 stale pen hover is worked around by `gts7fe-penpark` ([docs/SPEN-HOVER.md](docs/SPEN-HOVER.md)) |
 | Wi-Fi, Bluetooth | Working (WCN6750). Mouse can wake from sleep |
 | Speakers, microphone | Working, 16-bit |
 | Cameras | Rear 8 MP with autofocus, front 5 MP, via libcamera and the SCAM app |
@@ -65,6 +65,7 @@ USB devices attached, overnight battery drain.
 | Backlight over a boot-loader-initialised DSI link, without a display driver | patch 0015 |
 | USB 3 plug orientation (PS5169 redriver) without an in-kernel Type-C port driver | patch 0016, `kernel/dts/usb3.dtsi` |
 | SM5714 USB PD, charging, OTG from userspace | `rootfs/usr/local/sbin/gts7fe-chargectl` |
+| GNOME 48 keeping a tablet pen's hover after it leaves range | `rootfs/usr/local/sbin/gts7fe-penpark` |
 | Sensor-hub orientation through iio-sensor-proxy's D-Bus API | `rootfs/usr/local/lib/s7fe-sensors/` |
 | GPS from the Qualcomm modem to GeoClue | `rootfs/usr/local/sbin/s7fe-gnssd` |
 

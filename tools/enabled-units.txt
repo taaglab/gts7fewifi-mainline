@@ -4,6 +4,7 @@ gts7fe-chargectl.service static
 gts7fe-gnss-modem.service static
 gts7fe-gnssd.service enabled
 gts7fe-hexagonrpcd.service enabled
+gts7fe-penpark.service enabled
 gts7fe-power-profiles.service enabled
 gts7fe-powerd.service enabled
 gts7fe-powerkey.service static

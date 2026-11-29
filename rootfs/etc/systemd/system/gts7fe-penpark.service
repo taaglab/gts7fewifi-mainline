@@ -1,0 +1,14 @@
+[Unit]
+Description=SM-T733 mainline: drop the S Pen's stale hover when it leaves range
+ConditionKernelVersion=>=7
+After=gts7fe-spen.service
+Wants=gts7fe-spen.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gts7fe-penpark
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
