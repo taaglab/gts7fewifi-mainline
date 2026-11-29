@@ -34,8 +34,7 @@ TWRP, then Anthony Karantonis's Debian 13 on the 5.4 kernel, then this mainline 
 | USB-C | Device mode and USB 2.0 host (hub, flash drive, keyboard, mouse, gamepad with rumble tested) |
 | microSD, volume keys, CPU frequency scaling | Working |
 
-Not supported by this kernel: USB 3 speeds and video out (the port is set up for USB 2 only; the
-USB 3 / DisplayPort wiring has not been done), and a real panel/backlight driver.
+Work in progress (not working yet): USB 3 speeds, video out, and a real panel/backlight driver.
 
 Not tested: USB Ethernet with a cable (the adapter's network chip is detected), sleep with USB
 devices attached, overnight battery drain.
