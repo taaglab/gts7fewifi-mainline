@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+# s7fe-sensord: Galaxy Tab S7 FE sensors for GNOME.
+# Talks to the Qualcomm sensor core (QMI service 400 over QRTR, protobuf payloads) and
+# offers iio-sensor-proxy's D-Bus API (net.hadess.SensorProxy on the system bus), so
+# gnome-shell auto-rotates and gnome-settings-daemon does automatic brightness.
+# Sensors stream only while some client has claimed them.
+import fcntl, math, os, signal, socket, struct, sys, time
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+
+CONF = {'ORIENT_POS_X': 'left-up', 'ORIENT_POS_Y': 'bottom-up', 'ORIENT_NEG_X': 'right-up',
+        'ORIENT_NEG_Y': 'normal', 'ACCEL_RATE': '10', 'ACCEL_BATCH_MS': '200',
+        'LUX_INDEX': '0', 'LUX_SCALE': '1.0', 'DEBUG': '0', 'TABLET_MODE': 'on'}
+try:
+    for line in open('/etc/s7fe-sensors.conf'):
+        line = line.split('#', 1)[0].strip()
+        if '=' in line:
+            k, v = line.split('=', 1); CONF[k.strip()] = v.strip()
+except OSError:
+    pass
+DEBUG = CONF['DEBUG'] == '1'
+def log(*a): print(*a, flush=True)
+def dbg(*a):
+    if DEBUG: print(*a, flush=True)
+
+# ---------------- protobuf (minimal) ----------------
+def varint(n):
+    out = b''
+    while True:
+        b = n & 0x7f; n >>= 7
+        out += bytes([b | (0x80 if n else 0)])
+        if not n: return out
+def key(f, wt): return varint((f << 3) | wt)
+def f_varint(f, v): return key(f, 0) + varint(v)
+def f_fixed64(f, v): return key(f, 1) + struct.pack('<Q', v)
+def f_fixed32(f, v): return key(f, 5) + struct.pack('<I', v)
+def f_float(f, v): return key(f, 5) + struct.pack('<f', v)
+def f_bytes(f, b): return key(f, 2) + varint(len(b)) + b
+
+def _rv(buf, i):
+    v = s = 0
+    while True:
+        b = buf[i]; i += 1; v |= (b & 0x7f) << s; s += 7
+        if not b & 0x80: return v, i
+def parse(buf):
+    i, out = 0, []
+    while i < len(buf):
+        k, i = _rv(buf, i); f, wt = k >> 3, k & 7
+        if wt == 0: v, i = _rv(buf, i)
+        elif wt == 1: v = buf[i:i+8]; i += 8
+        elif wt == 5: v = buf[i:i+4]; i += 4
+        elif wt == 2: l, i = _rv(buf, i); v = buf[i:i+l]; i += l
+        else: raise ValueError('wiretype %d' % wt)
+        out.append((f, wt, v))
+    return out
+
+SUID_LOOKUP = (0xABABABABABABABAB, 0xABABABABABABABAB)
+def suid_msg(lo, hi): return f_fixed64(1, lo) + f_fixed64(2, hi)
+def suid_of(b):
+    d = {f: v for f, wt, v in parse(b)}
+    return struct.unpack('<Q', d[1])[0], struct.unpack('<Q', d[2])[0]
+def client_req(suid, msg_id, payload=None, batch_us=None):
+    m = f_bytes(1, suid_msg(*suid)) + f_fixed32(2, msg_id)
+    m += f_bytes(3, f_varint(1, 1) + f_varint(2, 1))     # deliver to APSS, non-wakeup
+    r = b''
+    if batch_us is not None: r += f_bytes(1, f_varint(1, batch_us))
+    if payload: r += f_bytes(2, payload)
+    return m + f_bytes(4, r)
+def floats(b):
+    vals = []
+    for f, wt, v in parse(b):
+        if f == 1 and wt == 5: vals.append(struct.unpack('<f', v)[0])
+        elif f == 1 and wt == 2: vals += list(struct.unpack('<%df' % (len(v) // 4), v))
+    return vals
+
+# ---------------- orientation ----------------
+ORIENT_DIRS = [(0.0, CONF['ORIENT_POS_X']), (90.0, CONF['ORIENT_POS_Y']),
+               (180.0, CONF['ORIENT_NEG_X']), (-90.0, CONF['ORIENT_NEG_Y'])]
+def angdiff(a, b): return abs((a - b + 180.0) % 360.0 - 180.0)
+def orientation_of(x, y, z, prev):
+    g = math.sqrt(x * x + y * y + z * z)
+    if g < 3.0: return prev                        # free fall / garbage
+    if math.hypot(x, y) < 0.5 * g: return prev     # lying (nearly) flat: keep current
+    ang = math.degrees(math.atan2(y, x))
+    if prev != 'undefined':
+        for c, name in ORIENT_DIRS:                # hysteresis: stay until 60 deg past centre
+            if name == prev and angdiff(ang, c) <= 60.0: return prev
+    return min(ORIENT_DIRS, key=lambda d: angdiff(ang, d[0]))[1]
+def _tilt(r):
+    if r > 0.9: return 'face-up'
+    if r < -0.9: return 'face-down'
+    if r > 0.4: return 'tilted-up'
+    if r < -0.4: return 'tilted-down'
+    return 'vertical'
+def tilt_of(x, y, z, prev=None):
+    g = math.sqrt(x * x + y * y + z * z) or 1.0
+    r = z / g
+    new = _tilt(r)
+    # hysteresis: near a boundary, keep the previous value (stops flapping)
+    if prev and new != prev and min(abs(abs(r) - 0.4), abs(abs(r) - 0.9)) < 0.08: return prev
+    return new
+
+# ---------------- sensor core client ----------------
+SNS_SVC, CTRL, IND_S, IND_L = 400, 0x20, 0x21, 0x22
+QRTR_PORT_CTRL = 0xfffffffe
+
+class SensorCore:
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.addr = None; self.sock = None; self.watch = None
+        self.txn = 1
+        self.suid = {}          # 'accel' / 'ambient_light' -> suid
+        self.want = set()       # streams clients want on
+        self.on = set()         # streams currently enabled
+        self.orient = 'undefined'; self.cand = None; self.cand_n = 0
+        self.tilt = 'vertical'; self.lux = 0.0
+        self._lookup()
+
+    # Watch QRTR for the sensor service appearing / disappearing (ADSP restarts).
+    def _lookup(self):
+        self.ns = socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM)
+        node = self.ns.getsockname()[0]
+        self.ns.sendto(struct.pack('<5I', 10, SNS_SVC, 0, 0, 0), (node, QRTR_PORT_CTRL))
+        GLib.io_add_watch(self.ns.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._ns_in)
+
+    def _ns_in(self, fd, cond):
+        try: d = self.ns.recv(64)
+        except OSError: return True
+        cmd, svc, ins, node, port = struct.unpack('<5I', d[:20])
+        if svc != SNS_SVC or not node: return True
+        if cmd == 4:
+            log('sensor service up at node %d port %d' % (node, port))
+            self._connect((node, port))
+        elif cmd == 5 and self.addr == (node, port):
+            log('sensor service went away (ADSP restart?)')
+            self._disconnect()
+        return True
+
+    def _connect(self, addr):
+        self._disconnect()
+        self.addr = addr
+        self.sock = socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.watch = GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._in)
+        self.suid = {}; self.on = set()
+        self._discover_tries = 0
+        self._discover()
+
+    def _discover(self):
+        if not self.sock or len(self.suid) == 2: return False
+        self._discover_tries += 1
+        for t in ('accel', 'ambient_light'):
+            if t not in self.suid:
+                self._send(client_req(SUID_LOOKUP, 512, f_bytes(1, t.encode()) + f_varint(2, 1)))
+        # sscrpcd may still be loading the registry: keep asking (every 2 s, then every 30 s)
+        GLib.timeout_add_seconds(2 if self._discover_tries < 60 else 30, self._discover)
+        return False
+
+    def _disconnect(self):
+        if self.watch: GLib.source_remove(self.watch); self.watch = None
+        if self.sock: self.sock.close(); self.sock = None
+        self.addr = None; self.on = set()
+        had = bool(self.suid); self.suid = {}
+        if had: self.on_change()
+
+    def _send(self, pb):
+        if not self.sock: return
+        tl = struct.pack('<BHH', 0x01, len(pb) + 2, len(pb)) + pb + struct.pack('<BHB', 0x10, 1, 0)
+        msg = struct.pack('<BHHH', 0, self.txn, CTRL, len(tl)) + tl
+        self.txn = (self.txn % 0xfffe) + 1
+        try: self.sock.sendto(msg, self.addr)
+        except OSError as e:
+            log('send failed: %s' % e); self._disconnect()
+
+    def has(self, t): return t in self.suid
+
+    def set_wanted(self, t, on):
+        (self.want.add if on else self.want.discard)(t)
+        self._apply()
+
+    def _apply(self):
+        for t in ('accel', 'ambient_light'):
+            if t not in self.suid: continue
+            if t in self.want and t not in self.on:
+                if t == 'accel':
+                    self._send(client_req(self.suid[t], 513, f_float(1, float(CONF['ACCEL_RATE'])),
+                                          batch_us=int(float(CONF['ACCEL_BATCH_MS']) * 1000)))
+                else:
+                    self._send(client_req(self.suid[t], 514))
+                self.on.add(t); log('%s on' % t)
+            elif t not in self.want and t in self.on:
+                self._send(client_req(self.suid[t], 10))
+                self.on.discard(t); log('%s off' % t)
+                if t == 'accel': self.cand = None; self.cand_n = 0
+
+    def _in(self, fd, cond):
+        while True:
+            try: d = self.sock.recv(65536)
+            except BlockingIOError: return True
+            except OSError as e:
+                log('recv failed: %s' % e); self._disconnect(); return False
+            try: self._handle(d)
+            except Exception as e: log('bad message: %r' % e)
+
+    def _handle(self, d):
+        typ, txn, mid, ln = struct.unpack('<BHHH', d[:7])
+        tlvs, i = {}, 7
+        while i < 7 + ln:
+            t, l = struct.unpack('<BH', d[i:i+3]); tlvs[t] = d[i+3:i+3+l]; i += 3 + l
+        if typ == 2:
+            r = struct.unpack('<HH', tlvs.get(0x02, b'\0\0\0\0')[:4])
+            if r[0]: log('sensor core refused a request: error %d' % r[1])
+            return
+        if typ != 4 or mid not in (IND_S, IND_L) or 0x02 not in tlvs: return
+        p = tlvs[0x02]
+        if len(p) >= 2 and struct.unpack('<H', p[:2])[0] == len(p) - 2: p = p[2:]
+        top = parse(p)
+        suid = [suid_of(v) for f, w, v in top if f == 1][0]
+        for f, w, v in top:
+            if f != 2: continue
+            e = {ff: vv for ff, ww, vv in parse(v)}
+            emid = struct.unpack('<I', e[1])[0]
+            pl = e.get(3, b'')
+            if emid == 768:                    # SUID lookup answer
+                dp = parse(pl)
+                dt = [vv for ff, ww, vv in dp if ff == 1][0].decode().rstrip('\0')
+                sl = [suid_of(vv) for ff, ww, vv in dp if ff == 2]
+                if sl and dt not in self.suid:
+                    self.suid[dt] = sl[0]; log('found %s' % dt)
+                    self._apply(); self.on_change()
+            elif emid == 1025:
+                vals = floats(pl)
+                if suid == self.suid.get('accel') and len(vals) >= 3: self._accel(*vals[:3])
+                elif suid == self.suid.get('ambient_light'): self._light(vals)
+
+    def _accel(self, x, y, z):
+        dbg('accel %.2f %.2f %.2f' % (x, y, z))
+        changed = False
+        t = tilt_of(x, y, z, self.tilt)
+        if t != self.tilt: self.tilt = t; changed = True
+        o = orientation_of(x, y, z, self.orient)
+        if o != self.orient:
+            # debounce: the new orientation must hold for 3 samples in a row
+            if o == self.cand: self.cand_n += 1
+            else: self.cand, self.cand_n = o, 1
+            if self.cand_n >= 3 or self.orient == 'undefined':
+                log('orientation %s -> %s' % (self.orient, o))
+                self.orient = o; self.cand = None; changed = True
+        else:
+            self.cand = None
+        if changed: self.on_change()
+
+    def _light(self, vals):
+        i = int(CONF['LUX_INDEX'])
+        if len(vals) <= i: return
+        lux = max(0.0, vals[i] * float(CONF['LUX_SCALE']))
+        dbg('light %s' % ['%.1f' % v for v in vals])
+        if lux != self.lux: self.lux = lux; self.on_change()
+
+# ---------------- virtual tablet-mode switch ----------------
+# GNOME only auto-rotates in "touch mode", which it turns off whenever any pointer device
+# exists. Samsung's always-present sec_touchpad (and any BT mouse) count as pointers. A
+# tablet-mode switch overrides that: switch on -> touch mode on.
+UI_SET_EVBIT, UI_SET_SWBIT, UI_DEV_CREATE, UI_DEV_DESTROY = 0x40045564, 0x4004556d, 0x5501, 0x5502
+EV_SYN, EV_SW, SW_TABLET_MODE = 0, 5, 1
+SWITCH_NAME = 'S7 FE tablet mode switch'
+
+def external_keyboard():
+    """A USB/Bluetooth/pogo keyboard with letter keys is attached."""
+    try: blocks = open('/proc/bus/input/devices').read().split('\n\n')
+    except OSError: return False
+    for b in blocks:
+        name = bus = key = ''
+        for l in b.splitlines():
+            if l.startswith('N: Name='): name = l[8:].strip('"')
+            elif l.startswith('I: Bus='): bus = l[7:11]
+            elif l.startswith('B: KEY='): key = l[7:]
+        if not key or name == SWITCH_NAME: continue
+        words = key.split()
+        low = int(words[-1], 16) if words else 0
+        has_letters = bool(low & (1 << 30)) and bool(low & (1 << 44))   # KEY_A, KEY_Z
+        if has_letters and (bus in ('0003', '0005') or 'pogo' in name.lower() or 'cover' in name.lower()):
+            return True
+    return False
+
+class TabletSwitch:
+    def __init__(self, mode):
+        self.mode = mode; self.fd = None; self.state = None
+        if mode == 'off': return
+        try:
+            self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
+            fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_SW)
+            fcntl.ioctl(self.fd, UI_SET_SWBIT, SW_TABLET_MODE)
+            dev = struct.pack('<80sHHHHi', SWITCH_NAME.encode(), 0x06, 0x1d6b, 0x0105, 1, 0) + bytes(4 * 64 * 4)
+            os.write(self.fd, dev)
+            fcntl.ioctl(self.fd, UI_DEV_CREATE)
+            log('created virtual tablet-mode switch (mode %s)' % mode)
+        except OSError as e:
+            log('no tablet-mode switch: %s' % e); self.fd = None; return
+        GLib.timeout_add(500, self.update)
+        if mode == 'auto':
+            self.mon = Gio.File.new_for_path('/dev/input').monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self.mon.connect('changed', lambda *a: GLib.timeout_add(1500, self.update))
+
+    def _emit(self, t, c, v):
+        os.write(self.fd, struct.pack('<qqHHi', 0, 0, t, c, v))
+
+    def update(self):
+        if self.fd is None: return False
+        want = 0 if (self.mode == 'auto' and external_keyboard()) else 1
+        if want != self.state:
+            self._emit(EV_SW, SW_TABLET_MODE, want); self._emit(EV_SYN, 0, 0)
+            self.state = want; log('tablet mode %s' % ('on' if want else 'off'))
+        return False
+
+    def close(self):
+        if self.fd is not None:
+            try: fcntl.ioctl(self.fd, UI_DEV_DESTROY); os.close(self.fd)
+            except OSError: pass
+
+# ---------------- D-Bus (iio-sensor-proxy API) ----------------
+NAME, PATH, IFACE = 'net.hadess.SensorProxy', '/net/hadess/SensorProxy', 'net.hadess.SensorProxy'
+XML = '''<node>
+ <interface name="net.hadess.SensorProxy">
+  <method name="ClaimAccelerometer"/><method name="ReleaseAccelerometer"/>
+  <method name="ClaimLight"/><method name="ReleaseLight"/>
+  <method name="ClaimProximity"/><method name="ReleaseProximity"/>
+  <property name="HasAccelerometer" type="b" access="read"/>
+  <property name="AccelerometerOrientation" type="s" access="read"/>
+  <property name="AccelerometerTilt" type="s" access="read"/>
+  <property name="HasAmbientLight" type="b" access="read"/>
+  <property name="LightLevelUnit" type="s" access="read"/>
+  <property name="LightLevel" type="d" access="read"/>
+  <property name="HasProximity" type="b" access="read"/>
+  <property name="ProximityNear" type="b" access="read"/>
+ </interface>
+</node>'''
+
+class Service:
+    def __init__(self):
+        self.claims = {'accel': set(), 'ambient_light': set()}
+        self.last = {}
+        self.core = SensorCore(self.publish)
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        info = Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0]
+        reg = getattr(self.bus, 'register_object_with_closures', None) or self.bus.register_object
+        reg(PATH, info, self.method, self.get_prop, None)
+        self.bus.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
+                                  '/org/freedesktop/DBus', None, Gio.DBusSignalFlags.NONE, self.owner_changed)
+        r = self.bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                               'RequestName', GLib.Variant('(su)', (NAME, 4)), GLib.VariantType('(u)'),
+                               Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+        if r != 1: log('could not own %s (reply %d) - is iio-sensor-proxy running?' % (NAME, r)); sys.exit(1)
+        log('ready on the system bus as %s' % NAME)
+        self.last = self.props()
+
+    def props(self):
+        c = self.core
+        return {'HasAccelerometer': GLib.Variant('b', c.has('accel')),
+                'AccelerometerOrientation': GLib.Variant('s', c.orient),
+                'AccelerometerTilt': GLib.Variant('s', c.tilt),
+                'HasAmbientLight': GLib.Variant('b', c.has('ambient_light')),
+                'LightLevelUnit': GLib.Variant('s', 'lux'),
+                'LightLevel': GLib.Variant('d', float(c.lux)),
+                'HasProximity': GLib.Variant('b', False),
+                'ProximityNear': GLib.Variant('b', False)}
+
+    def publish(self):
+        if not hasattr(self, 'bus'): return
+        now = self.props()
+        changed = {k: v for k, v in now.items() if k not in self.last or self.last[k] != v}
+        self.last = now
+        if changed:
+            dbg('changed: %s' % {k: v.unpack() for k, v in changed.items()})
+            self.bus.emit_signal(None, PATH, 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                                 GLib.Variant('(sa{sv}as)', (IFACE, changed, [])))
+
+    def get_prop(self, conn, sender, path, iface, prop):
+        return self.props().get(prop)
+
+    def method(self, conn, sender, path, iface, method, params, inv):
+        kind = {'Accelerometer': 'accel', 'Light': 'ambient_light'}
+        for verb in ('Claim', 'Release'):
+            if method.startswith(verb):
+                k = kind.get(method[len(verb):])
+                if k:
+                    (self.claims[k].add if verb == 'Claim' else self.claims[k].discard)(sender)
+                    log('%s %s by %s (%d client(s))' % (verb.lower(), k, sender, len(self.claims[k])))
+                    self.core.set_wanted(k, bool(self.claims[k]))
+                inv.return_value(None)
+                return
+        inv.return_dbus_error('org.freedesktop.DBus.Error.UnknownMethod', method)
+
+    def owner_changed(self, conn, sender, path, iface, signal, params):
+        name, old, new = params.unpack()
+        if new: return
+        for k, s in self.claims.items():
+            if name in s:
+                s.discard(name); log('%s gone, drops %s' % (name, k))
+                self.core.set_wanted(k, bool(s))
+
+def main():
+    loop = GLib.MainLoop()
+    svc = Service()
+    sw = TabletSwitch(CONF['TABLET_MODE'])
+    def stop():
+        for k in list(svc.core.want): svc.core.set_wanted(k, False)
+        sw.close()
+        loop.quit(); return False
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, stop)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, stop)
+    loop.run()
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733 mainline: start the S Pen digitizer after boot
+ConditionKernelVersion=>=7
+ConditionPathExists=/sys/module/i2c_qcom_geni/parameters/allow_manual_probe
+After=gts7fe-speakers.service gts7fe-sdcard.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/gts7fe-spen-up
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

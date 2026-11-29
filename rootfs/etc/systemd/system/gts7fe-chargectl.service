@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733 USB-PD charging with stock limits (5 V and 9 V)
+# Started by gts7fe-chargectl.timer, after the desktop is up, never during boot.
+After=gts7fe-powerd.service
+Wants=gts7fe-powerd.service
+
+[Service]
+ExecStart=/usr/local/sbin/gts7fe-chargectl
+# Also covers crashes and kills: leave the charger at the 500 mA limits.
+ExecStopPost=/usr/local/sbin/gts7fe-chargectl --safe
+Restart=on-failure
+RestartSec=5

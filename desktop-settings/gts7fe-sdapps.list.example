@@ -1,0 +1,3 @@
+# Absolute directories to keep on the microSD under /mnt/sdcard/system-apps and bind
+# back into place. One per line; remove these comments before use.
+/opt/example-app

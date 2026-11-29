@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Start the power button service after boot has settled
+
+[Timer]
+OnBootSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

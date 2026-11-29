@@ -1,0 +1,46 @@
+# Colour matrices decoded from Samsung's camera tuning data; no licence is claimed or granted over them.
+# SM-T733 rear camera (Sony IMX355), libcamera simple IPA tuning.
+# BlackLevel: measured 64 @10-bit from raw frames (2026-11-24), in 16-bit units.
+# Ccm: colour-correction matrices decoded from Samsung's CamX tuning file
+# (cc13, group 3 of 4, the densest), keyed by the midpoint of each CCT window.
+# Row order was confirmed on the front camera; the choice of group is still provisional.
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 2400
+          ccm: [ 1.667, -0.500, -0.167,
+                -0.363,  1.392, -0.029,
+                -0.114, -0.940,  2.054 ]
+        - ct: 2900
+          ccm: [ 2.006, -0.175, -0.831,
+                -0.341,  1.544, -0.202,
+                -0.087, -0.776,  1.863 ]
+        - ct: 3300
+          ccm: [ 1.954, -0.078, -0.876,
+                -0.199,  1.449, -0.250,
+                 0.008, -0.823,  1.815 ]
+        - ct: 3700
+          ccm: [ 1.846, -0.667, -0.179,
+                -0.236,  1.543, -0.307,
+                 0.092, -0.899,  1.807 ]
+        - ct: 4200
+          ccm: [ 1.663, -0.716,  0.053,
+                -0.221,  1.295, -0.074,
+                -0.043, -0.577,  1.620 ]
+        - ct: 5000
+          ccm: [ 1.713, -0.712, -0.002,
+                -0.219,  1.374, -0.155,
+                 0.053, -0.709,  1.656 ]
+        - ct: 6500
+          ccm: [ 1.891, -0.842, -0.050,
+                -0.116,  1.397, -0.281,
+                -0.006, -0.526,  1.532 ]
+  - Adjust:
+  - Agc:
+...

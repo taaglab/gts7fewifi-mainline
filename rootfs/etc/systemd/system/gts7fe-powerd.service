@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733 mainline: battery power meter (SM5714 fuel gauge, read-only)
+ConditionKernelVersion=>=7
+After=gts7fe-spen.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gts7fe-powerd
+Restart=on-failure
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

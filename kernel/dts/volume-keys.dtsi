@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * SM-T733 volume-down key: PMK8350 PON RESIN, as in the stock 5.4 DT
+ * (pon_hlos@1300, qcom,pon-type = 1, linux,code = KEY_VOLUMEDOWN).
+ * Volume-up stays on gpio-keys. Handled by the built-in pm8941-pwrkey driver;
+ * the PMIC's own Power+VolDown hardware reset is not affected.
+ */
+#include <dt-bindings/input/linux-event-codes.h>
+
+&pon_resin {
+    linux,code = <KEY_VOLUMEDOWN>;
+    status = "okay";
+};

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# SM-T733 cameras: SCAM drives the rear lens (DW9808, CCI1 master 1, 0x0c) from userspace.
+# Give the video group the I2C character devices of the CCI1 controller only (front sensor + lens bus).
+SUBSYSTEM=="i2c-dev", DEVPATH=="*/ac4b000.cci/*", GROUP="video", MODE="0660"

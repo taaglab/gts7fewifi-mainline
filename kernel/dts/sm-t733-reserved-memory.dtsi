@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Static ranges captured on this SM-T733, excluding ranges Kodiak already reserves. */
+/ {
+	reserved-memory {
+		/* reserved_xbl_uefi: reserved_xbl_uefi@80880000 */
+		firmware-reserved@80880000 {
+			reg = <0x0 0x80880000 0x0 0x4000>;
+			no-map;
+		};
+		/* pil_adsp_mem: adsp@86700000 */
+		firmware-reserved@84700000 {
+			reg = <0x0 0x84700000 0x0 0x2000000>;
+			no-map;
+		};
+		/* pil_camera_mem: video@8ad00000 */
+		firmware-reserved@8ad00000 {
+			reg = <0x0 0x8ad00000 0x0 0x500000>;
+			no-map;
+		};
+		/* pil_ipa_gsi_mem: ipa_gsi@8b710000 */
+		firmware-reserved@8b710000 {
+			reg = <0x0 0x8b710000 0x0 0xa000>;
+			no-map;
+		};
+		/* dummy_mem */
+		firmware-reserved@9c700000 {
+			reg = <0x0 0x9c700000 0x0 0x100000>;
+			no-map;
+		};
+		/* hdm_region@9FB00000 */
+		firmware-reserved@9fb00000 {
+			reg = <0x0 0x9fb00000 0x0 0x1000>;
+			no-map;
+		};
+		/* kaslr_region@A0001000 */
+		firmware-reserved@a0001000 {
+			reg = <0x0 0xa0001000 0x0 0x1000>;
+			no-map;
+		};
+		/* tima_region@B0100000 */
+		firmware-reserved@b0100000 {
+			reg = <0x0 0xb0100000 0x0 0x100000>;
+			no-map;
+		};
+		/* uh_heap_region */
+		firmware-reserved@b0200000 {
+			reg = <0x0 0xb0200000 0x0 0x200000>;
+			no-map;
+		};
+		/* uh_guest_region */
+		firmware-reserved@b0400000 {
+			reg = <0x0 0xb0400000 0x0 0xe00000>;
+			no-map;
+		};
+		/* removed_mem: removed_region@c0000000 */
+		firmware-reserved@c0000000 {
+			reg = <0x0 0xc0000000 0x0 0x5f00000>;
+			no-map;
+		};
+		/* qrtr_shbuf: qrtr-shmem */
+		firmware-reserved@d7ef7000 {
+			reg = <0x0 0xd7ef7000 0x0 0x9000>;
+			no-map;
+		};
+		/* chan0_shbuf: neuron_block@0 */
+		firmware-reserved@d7f00000 {
+			reg = <0x0 0xd7f00000 0x0 0x80000>;
+			no-map;
+		};
+		/* chan1_shbuf: neuron_block@1 */
+		firmware-reserved@d7f80000 {
+			reg = <0x0 0xd7f80000 0x0 0x80000>;
+			no-map;
+		};
+		/* splash_memory: splash_region */
+		cont_splash_mem: firmware-reserved@e1000000 {
+			reg = <0x0 0xe1000000 0x0 0x2300000>;
+			no-map;
+		};
+		/* dfps_data_memory: dfps_data_memory */
+		firmware-reserved@e3300000 {
+			reg = <0x0 0xe3300000 0x0 0x100000>;
+			no-map;
+		};
+		/* sec_debug_region@F0000000 */
+		firmware-reserved@f0000000 {
+			reg = <0x0 0xf0000000 0x0 0x900000>;
+			no-map;
+		};
+		/* ss_plog@1B0900000 */
+		firmware-reserved@f0900000 {
+			reg = <0x0 0xf0900000 0x0 0x200000>;
+			no-map;
+		};
+		ramoops@f0b00000 {
+			compatible = "ramoops";
+			reg = <0 0xf0b00000 0 0x100000>;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			ftrace-size = <0x40000>;
+			pmsg-size = <0x40000>;
+		};
+	};
+};

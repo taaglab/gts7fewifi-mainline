@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Start native GNOME after late Adreno initialization
+
+[Timer]
+OnActiveSec=22s
+AccuracySec=1s
+Unit=s7fe-diag-native-gnome.service
+
+[Install]
+WantedBy=multi-user.target

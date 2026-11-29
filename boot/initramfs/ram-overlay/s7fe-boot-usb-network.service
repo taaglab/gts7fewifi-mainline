@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Configure private USB maintenance network
+Wants=ssh.service
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /run/s7fe-diag-v16/usb-network.sh
+TimeoutStartSec=15s
+RemainAfterExit=yes

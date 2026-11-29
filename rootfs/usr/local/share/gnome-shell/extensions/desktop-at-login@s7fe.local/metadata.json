@@ -1,0 +1,6 @@
+{
+  "uuid": "desktop-at-login@s7fe.local",
+  "name": "S7 FE Desktop at Login",
+  "description": "Close Overview at the end of this tablet's GNOME startup.",
+  "shell-version": ["48"]
+}

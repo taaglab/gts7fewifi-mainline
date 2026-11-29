@@ -1,0 +1,7 @@
+{
+  "uuid": "s7fe-power-meter@s7fe.local",
+  "name": "S7 FE Power Meter",
+  "description": "Live battery power in/out (watts) from the SM5714 fuel gauge via gts7fe-powerd.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "version": 1
+}

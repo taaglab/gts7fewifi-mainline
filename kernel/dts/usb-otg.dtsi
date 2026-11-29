@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// protected33: USB-C port can switch between device (default) and host.
+// The role is set from userspace (gts7fe-chargectl) through
+// /sys/class/usb_role/a600000.usb-role-switch/role. USB 2 only, as before.
+&usb_1 {
+	dr_mode = "otg";
+	role-switch-default-mode = "peripheral";
+};

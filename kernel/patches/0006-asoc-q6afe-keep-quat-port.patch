@@ -1,0 +1,35 @@
+Subject: [PATCH 06/14] ASoC: qdsp6: keep the running QUAT TDM port on re-prepare
+
+SM-T733 only. Stopping the port while the stream is paused is never acknowledged.
+
+---
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -6,6 +6,7 @@
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/device.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+@@ -390,6 +391,18 @@
+ 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
+ 	int rc;
+ 
++	if (dai_data->is_port_started[dai->id] && dai->id == QUATERNARY_TDM_RX_0 &&
++	    of_machine_is_compatible("samsung,gts7fewifi")) {
++		/*
++		 * SM-T733 speakers: DPCM prepares this BE before the FE, while the
++		 * FE's ASM stream is still paused with buffered data; stopping the
++		 * port then is never ACKed by the DSP (AFE close -110) and wedges
++		 * audio. The board fixup forces one fixed TDM config, so keep the
++		 * running port, as downstream msm-dai-q6 does.
++		 */
++		return 0;
++	}
++
+ 	if (dai_data->is_port_started[dai->id]) {
+ 		/* stop the port and restart with new port config */
+ 		rc = q6afe_port_stop(dai_data->port[dai->id]);

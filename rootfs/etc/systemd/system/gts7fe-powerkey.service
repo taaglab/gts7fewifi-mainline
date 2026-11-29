@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Galaxy Tab S7 FE power button (screen off / on)
+ConditionKernelVersion=>=7
+After=gts7fe-power-profiles.service
+
+[Service]
+ExecStart=/usr/local/sbin/gts7fe-powerkey
+Restart=on-failure
+RestartSec=3

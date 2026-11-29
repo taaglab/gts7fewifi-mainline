@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# systemd user generator: apply the GNOME Shell GPU/display overrides that match
+# the running kernel (owner rule: GPU environment is kernel-conditional).
+#   5.4.*  -> KGSL/zink path from the 5.4 install (s7fe-native-shell)
+#   7.*    -> mainline Adreno (msm) render node + simpledrm scanout
+set -eu
+normal_dir="$1"
+case "$(uname -r)" in
+    5.4.*) src=/usr/local/share/s7fe/kernel-5.4/user ;;
+    7.*)   src=/usr/local/share/s7fe/kernel-mainline/user ;;
+    *)     exit 0 ;;
+esac
+[ -d "$src" ] || exit 0
+for dir in "$src"/*.d; do
+    [ -d "$dir" ] || continue
+    mkdir -p "$normal_dir/${dir##*/}"
+    for conf in "$dir"/*.conf; do
+        [ -f "$conf" ] && ln -sf "$conf" "$normal_dir/${dir##*/}/${conf##*/}"
+    done
+done

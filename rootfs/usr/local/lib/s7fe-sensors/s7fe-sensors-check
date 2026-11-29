@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+# s7fe-sensors-check [seconds]: claim the accelerometer and light sensor through the same
+# D-Bus API GNOME uses, and print every change (like iio-sensor-proxy's monitor-sensor).
+import sys
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+secs = int(sys.argv[1]) if len(sys.argv) > 1 else 30
+p = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, None,
+        'net.hadess.SensorProxy', '/net/hadess/SensorProxy', 'net.hadess.SensorProxy', None)
+def g(n):
+    v = p.get_cached_property(n); return v.unpack() if v is not None else None
+if p.get_name_owner() is None: sys.exit("net.hadess.SensorProxy is not running")
+print("HasAccelerometer=%s HasAmbientLight=%s" % (g('HasAccelerometer'), g('HasAmbientLight')))
+p.call_sync('ClaimAccelerometer', None, 0, -1, None)
+p.call_sync('ClaimLight', None, 0, -1, None)
+print("orientation=%s tilt=%s light=%.1f %s" % (g('AccelerometerOrientation'), g('AccelerometerTilt'), g('LightLevel') or 0, g('LightLevelUnit')), flush=True)
+def changed(proxy, ch, inv):
+    for k, v in ch.unpack().items(): print("  %-26s %s" % (k, round(v, 1) if isinstance(v, float) else v), flush=True)
+p.connect('g-properties-changed', changed)
+loop = GLib.MainLoop(); GLib.timeout_add_seconds(secs, loop.quit); loop.run()
+p.call_sync('ReleaseAccelerometer', None, 0, -1, None); p.call_sync('ReleaseLight', None, 0, -1, None)

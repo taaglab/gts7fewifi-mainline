@@ -1,0 +1,14 @@
+0001-media-i2c-add-gc5035.patch
+0002-input-add-gts7fe-w9021.patch
+0003-asoc-cs35l45-gts7fe-protection.patch
+0004-asoc-qcom-sm8250-gts7fe-quat-tdm.patch
+0005-asoc-q6asm-reuse-stream.patch
+0006-asoc-q6afe-keep-quat-port.patch
+0007-serial-qcom-geni-autocts-rxbuf.patch
+0008-bluetooth-hci-ldisc-gts7fe-wakeup.patch
+0009-misc-add-gts7fe-btpower.patch
+0010-i2c-qcom-geni-manual-probe.patch
+0011-drm-simpledrm-builtin-panel.patch
+0012-drm-msm-defer-gpu-probe.patch
+0013-DIAG-msm-devfreq-logging.patch
+0014-DIAG-serial-qcom-geni-uart5.patch

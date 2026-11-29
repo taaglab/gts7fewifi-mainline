@@ -1,0 +1,15 @@
+
+# s7fe-sensors: do not suspend in tablet mode
+[s7fe-sensors gpio-keys]
+MatchName=gpio-keys
+ModelTabletModeNoSuspend=1
+
+# s7fe-sensors: do not suspend in tablet mode
+[s7fe-sensors qpnp_pon]
+MatchName=qpnp_pon
+ModelTabletModeNoSuspend=1
+
+# s7fe-sensors: do not suspend in tablet mode
+[s7fe-sensors S7 FE Display Wake]
+MatchName=S7 FE Display Wake
+ModelTabletModeNoSuspend=1

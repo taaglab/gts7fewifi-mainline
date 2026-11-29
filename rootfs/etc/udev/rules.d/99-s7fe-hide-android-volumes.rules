@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Hide Android and firmware partitions on the internal UFS from desktop volume lists.
+# Keep the Linux root partition (GPT label userdata) visible.
+SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_PATH}=="platform-1d84000.ufshc-scsi-*", ENV{PARTNAME}!="userdata", ENV{UDISKS_IGNORE}="1"

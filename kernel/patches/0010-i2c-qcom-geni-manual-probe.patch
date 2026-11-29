@@ -1,0 +1,40 @@
+Subject: [PATCH 10/14] i2c: qcom-geni: allow a controller to be started by hand after boot
+
+Workaround: starting the S Pen bus during boot broke UFS and USB probing.
+
+---
+diff --git a/drivers/i2c/busses/i2c-qcom-geni.c b/drivers/i2c/busses/i2c-qcom-geni.c
+--- a/drivers/i2c/busses/i2c-qcom-geni.c
++++ b/drivers/i2c/busses/i2c-qcom-geni.c
+@@ -1150,12 +1150,31 @@
+ 				  Bps_to_icc(gi2c->clk_freq_out));
+ }
+ 
++/*
++ * SM-T733: a controller marked "samsung,manual-probe" is never started
++ * during boot. Its first bring-up on this board (S Pen bus, QUP SE13)
++ * stopped UFS and USB from probing, so it is only bound by hand after
++ * boot: set allow_manual_probe=1, then write the device name to
++ * /sys/bus/platform/drivers/geni_i2c/bind.
++ */
++static bool allow_manual_probe;
++module_param(allow_manual_probe, bool, 0644);
++MODULE_PARM_DESC(allow_manual_probe, "Allow binding controllers marked samsung,manual-probe");
++
+ static int geni_i2c_probe(struct platform_device *pdev)
+ {
+ 	struct geni_i2c_dev *gi2c;
+ 	int ret;
+ 	struct device *dev = &pdev->dev;
+ 
++	if (of_property_read_bool(dev->of_node, "samsung,manual-probe") &&
++	    !READ_ONCE(allow_manual_probe)) {
++		dev_info(dev, "manual-probe controller: not started at boot\n");
++		return -ENODEV;
++	}
++	if (of_property_read_bool(dev->of_node, "samsung,manual-probe"))
++		dev_info(dev, "manual-probe controller: starting by request\n");
++
+ 	gi2c = devm_kzalloc(dev, sizeof(*gi2c), GFP_KERNEL);
+ 	if (!gi2c)
+ 		return -ENOMEM;

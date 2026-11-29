@@ -1,0 +1,4 @@
+.s7fe-power-label { font-feature-settings: "tnum"; padding-left: 4px; }
+.s7fe-power-in { color: #57e389; }
+.s7fe-power-out { color: #ffffff; }
+.s7fe-power-stale { color: #9a9996; }

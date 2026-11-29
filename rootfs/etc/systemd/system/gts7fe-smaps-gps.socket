@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=S Maps access to the tablet GPS feed (mainline)
+ConditionKernelVersion=>=7
+
+[Socket]
+ListenStream=/run/smaps-gps/nmea.sock
+SocketMode=0600
+SocketUser=@GTS7FE_USER@
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

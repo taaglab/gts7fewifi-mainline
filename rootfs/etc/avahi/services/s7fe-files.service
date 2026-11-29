@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group><name>S7 FE files</name><service><type>_sftp-ssh._tcp</type><port>22</port></service></service-group>

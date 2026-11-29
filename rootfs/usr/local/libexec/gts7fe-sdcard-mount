@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# SM-T733 mainline: check and mount the microSD from its /etc/fstab line.
+# Mainline boots with fstab=no, and the initramfs marks every non-root block
+# device read-only (UFS safety policy). Only this card (matched by UUID, on an
+# mmcblk device) is made writable again, as it was on 5.4.
+set -eu
+# The UUID is the one on the /mnt/sdcard line in /etc/fstab.
+uuid=$(awk '$1 ~ /^UUID=/ && $2 == "/mnt/sdcard" {sub(/^UUID=/, "", $1); print $1; exit}' /etc/fstab)
+[ -n "$uuid" ] || { echo "gts7fe-sdcard: no /mnt/sdcard line in /etc/fstab"; exit 0; }
+dev=/dev/disk/by-uuid/$uuid
+for i in $(seq 1 50); do [ -e "$dev" ] && break; sleep 0.2; done
+[ -e "$dev" ] || { echo "gts7fe-sdcard: no card"; exit 0; }
+mountpoint -q /mnt/sdcard && exit 0
+part=$(readlink -f "$dev"); pname=${part##*/}
+case "$pname" in mmcblk*p[0-9]*) ;; *) echo "gts7fe-sdcard: $part is not a microSD partition; left read-only"; exit 1;; esac
+disk=/dev/$(basename "$(readlink -f /sys/class/block/$pname/..)")
+blockdev --setrw "$disk"; blockdev --setrw "$part"
+e2fsck -p "$part" || [ $? -le 1 ]
+mount /mnt/sdcard
+echo "gts7fe-sdcard: $part mounted $(findmnt -n -o OPTIONS /mnt/sdcard)"

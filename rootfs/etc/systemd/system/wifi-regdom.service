@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733: load wireless regulatory database and set the Wi-Fi country
+Documentation=file:///etc/systemd/system/wifi-regdom.service
+After=local-fs.target
+Before=NetworkManager.service network-pre.target
+Wants=network-pre.target
+ConditionPathExists=/lib/firmware/regulatory.db
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# cfg80211 is built in and cannot read regulatory.db before root is mounted; reload it here.
+# The kernel trusts only the upstream regdb key (alternative set to regulatory.db-upstream).
+ExecStart=-/usr/sbin/iw reg reload
+EnvironmentFile=/etc/default/gts7fe-regdom
+ExecStart=/usr/sbin/iw reg set ${COUNTRY}
+
+[Install]
+WantedBy=multi-user.target

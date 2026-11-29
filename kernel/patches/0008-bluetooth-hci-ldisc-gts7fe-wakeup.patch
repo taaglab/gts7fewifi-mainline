@@ -1,0 +1,42 @@
+Subject: [PATCH 08/14] Bluetooth: hci_ldisc: allow wakeup on the SM-T733
+
+Lets a Bluetooth mouse or keyboard stay connected across suspend and wake the tablet.
+
+---
+diff --git a/drivers/bluetooth/hci_ldisc.c b/drivers/bluetooth/hci_ldisc.c
+--- a/drivers/bluetooth/hci_ldisc.c
++++ b/drivers/bluetooth/hci_ldisc.c
+@@ -27,6 +27,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/firmware.h>
+ #include <linux/serdev.h>
++#include <linux/of.h>
+ 
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+@@ -673,6 +674,15 @@
+ 	tty_unthrottle(tty);
+ }
+ 
++/* SM-T733: Bluetooth is attached with btattach over a pty that bridges to
++ * uart7, whose RX line has a wake interrupt. Without a wakeup callback the
++ * core disconnects everything and stops scanning on suspend.
++ */
++static bool gts7fe_hci_wakeup(struct hci_dev *hdev)
++{
++	return true;
++}
++
+ static int hci_uart_register_dev(struct hci_uart *hu)
+ {
+ 	struct hci_dev *hdev;
+@@ -730,6 +740,9 @@
+ 	if (test_bit(HCI_UART_INIT_PENDING, &hu->hdev_flags))
+ 		return 0;
+ 
++	if (of_machine_is_compatible("samsung,gts7fewifi"))
++		hdev->wakeup = gts7fe_hci_wakeup;
++
+ 	if (hci_register_dev(hdev) < 0) {
+ 		BT_ERR("Can't register HCI device");
+ 		percpu_down_write(&hu->proto_lock);

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733 mainline speakers: calibrated Cirrus protection bring-up and PipeWire sink
+ConditionKernelVersion=>=7
+Requires=gts7fe-adsp.service
+After=gts7fe-adsp.service gts7fe-audio-mic.service sound.target alsa-restore.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/gts7fe-speakers-setup
+RemainAfterExit=yes
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

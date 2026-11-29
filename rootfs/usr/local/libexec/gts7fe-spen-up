@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# SM-T733 mainline: start the S Pen bus (QUP I2C13) after boot. The controller is
+# marked samsung,manual-probe so it is never started during boot.
+set -eu
+p=/sys/module/i2c_qcom_geni/parameters/allow_manual_probe
+dev=a94000.i2c
+[ -e "$p" ] || { echo "gts7fe-spen: kernel has no manual-probe switch"; exit 0; }
+[ -e /sys/bus/platform/drivers/geni_i2c/$dev ] && { echo "gts7fe-spen: already started"; exit 0; }
+echo 1 > "$p"
+echo "$dev" > /sys/bus/platform/drivers/geni_i2c/bind
+for i in $(seq 1 30); do grep -qs "W9021" /sys/class/input/event*/device/name && break; sleep 0.2; done
+grep -qs "W9021" /sys/class/input/event*/device/name && echo "gts7fe-spen: S Pen ready" || { echo "gts7fe-spen: bus started, no pen input"; exit 1; }

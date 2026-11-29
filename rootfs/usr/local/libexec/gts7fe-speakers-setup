@@ -1,0 +1,92 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# SM-T733 mainline: bring up both CS35L46 speaker amps with Samsung's calibrated
+# protection firmware, then enable the "Tablet Speakers" PipeWire sink.
+# Same steps as the verified manual bring-up (protected9, 2026-11-24).
+# On any failure both amps are forced off and the speaker sink stays disabled.
+set -euo pipefail
+case $(uname -r) in 7.*) ;; *) exit 0;; esac
+card=SamsungGalaxyTa
+log(){ echo "gts7fe-speakers: $*"; }
+c(){ amixer -q -c "$card" cset "name=$1" "$2"; }
+g(){ amixer -c "$card" cget "name=$1" | sed -n 's/.*: values=//p'; }
+safe_off(){
+    c 'QUAT_TDM_RX_0 Audio Mixer MultiMedia2' 0 || true
+    for s in Left Right; do c "$s AMP Enable Switch" off || true; done
+}
+ok=no
+finish(){
+    [ -n "${play:-}" ] && kill "$play" 2>/dev/null || true
+    if [ "$ok" != yes ]; then
+        safe_off
+        log "FAILED; amps left off, speaker sink not enabled"
+    fi
+}
+trap finish EXIT
+
+for i in $(seq 1 150); do [ -e /proc/asound/$card/id ] && break; sleep 0.2; done
+test "$(cat /proc/asound/$card/id)" = "$card"
+pcm=$(python3 -I - <<'PY'
+from pathlib import Path
+p=[x for x in Path('/proc/asound/SamsungGalaxyTa').glob('pcm*p/info') if 'id: MultiMedia2 (*)' in x.read_text()]
+assert len(p)==1
+print(next(x.split(':',1)[1].strip() for x in p[0].read_text().splitlines() if x.startswith('device:')))
+PY
+)
+safe_off
+for d in 1-0030 1-0031; do echo on > /sys/bus/i2c/devices/$d/power/control; done
+python3 -I /usr/local/libexec/gts7fe-inspect-registers.py >/dev/null   # asserts both amps off
+sha256sum --quiet -c <<'SUMS'
+20a74625b08ac27a69339248abcae50a866a95f184064a6bf872455c78a3907a  /usr/lib/firmware/cs35l45-dsp1-spk-prot.wmfw
+c8d57a606fade51807ed665b8f6b32dc11ec725b8cd93ff0bfd7bc24e1a534bc  /usr/lib/firmware/cs35l45-dsp1-spk-prot.bin
+SUMS
+
+for s in Left Right; do
+    c "$s Amplifier Mode" SPK
+    c "$s Analog PCM Volume" 3          # Samsung stock 19 dB
+    c "$s Digital PCM Volume" 409       # 0 dB (kernel refuses anything higher)
+    c "$s DSP1 Firmware" Protection
+    if [ "$(g "$s DSP1 Preload Switch")" != on ]; then
+        c "$s DSP1 Preload Switch" on
+    fi
+    c "$s DACPCM Source" DSP_TX1
+    c "$s DSP_RX1 Source" ASP_RX1
+    c "$s DSP_RX2 Source" ASP_RX1
+    c "$s DSP_RX3 Source" VMON
+    c "$s DSP_RX4 Source" IMON
+    c "$s DSP_RX5 Source" VDD_BATTMON
+    c "$s DSP_RX6 Source" VDD_BSTMON
+    c "$s DSP_RX7 Source" CLASSH_TGT
+    log "$s protection firmware loaded"
+done
+
+# Calibrated protection prepare needs a running (silent) stream on the QUAT link.
+head -c 1152000 /dev/zero > /run/gts7fe-prepare-zero.pcm
+c 'QUAT_TDM_RX_0 Audio Mixer MultiMedia2' 1
+for s in Left Right; do
+    aplay -q -D "hw:CARD=$card,DEV=$pcm" -t raw -f S16_LE -r48000 -c2 /run/gts7fe-prepare-zero.pcm &
+    play=$!
+    sleep 1
+    c "$s Protection Prepare Switch" 1
+    wait "$play"; play=
+    test "$(g "$s Protection Calibration Verified")" = on
+    log "$s calibrated protection verified"
+done
+rm -f /run/gts7fe-prepare-zero.pcm
+
+# Normal use: DAPM powers each amp only while audio plays (kernel re-checks
+# protection and routing every time it switches output on).
+for s in Left Right; do c "$s AMP Enable Switch" on; done
+ok=yes
+log "speakers ready"
+
+# Swap the disabled placeholder for the real speaker sink, then restart the
+# PipeWire of any logged-in user so it appears now (5.4 did the same).
+dst=/etc/pipewire/pipewire.conf.d/60-s7fe-speakers.conf
+while mountpoint -q "$dst"; do umount "$dst"; done
+mount --bind /usr/local/share/gts7fe-audio/speakers.conf "$dst"
+for uid in $(loginctl list-users --no-legend | awk '$1>=1000{print $1}'); do
+    user=$(id -nu "$uid")
+    systemctl --user -M "$user@" try-restart pipewire.service pipewire-pulse.service wireplumber.service || true
+    log "restarted PipeWire for $user"
+done

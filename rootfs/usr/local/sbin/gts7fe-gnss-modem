@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# SM-T733 on mainline: bring up the modem for GPS. Started on demand by gts7fe-gnssd.
+#  * tqftpserv serves the modem's RF-card/config files (modem_pr/...) from the
+#    remoteproc firmware directory /usr/lib/firmware/qcom/sm7325/samsung/gts7fewifi
+#  * rmtfs -P -r -s: serves modemst1/modemst2/fsg READ-ONLY (never writes them),
+#    then boots the mpss remoteproc and shuts it down again when rmtfs exits
+#  * the service locator (pd-mapper) is in the kernel (CONFIG_QCOM_PD_MAPPER)
+set -eu
+log() { echo "gts7fe-gnss-modem: $*"; }
+case "$(uname -r)" in 7.*) ;; *) log "mainline kernels only"; exit 1 ;; esac
+rp=
+for r in /sys/class/remoteproc/remoteproc*; do
+    case "$(cat "$r/firmware" 2>/dev/null)" in */gts7fewifi/modem.mdt) rp=$r ;; esac
+done
+[ -n "$rp" ] || { log "modem remoteproc not found"; exit 1; }
+[ -c /dev/qcom_rmtfs_mem1 ] || { log "/dev/qcom_rmtfs_mem1 missing"; exit 1; }
+log "modem remoteproc $(basename "$rp") is $(cat "$rp/state")"
+tqftpserv &
+tq=$!
+trap 'kill "$tq" 2>/dev/null || true' EXIT INT TERM
+sleep 1
+rmtfs -P -r -s

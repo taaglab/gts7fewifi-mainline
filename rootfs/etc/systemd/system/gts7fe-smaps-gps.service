@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Forward the S7 FE built-in GPS feed to S Maps (mainline)
+ConditionKernelVersion=>=7
+Requires=gts7fe-gnssd.service
+After=gts7fe-gnssd.service
+
+[Service]
+User=geoclue
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=10s /run/s7fe-gnss/nmea.sock
+NoNewPrivileges=yes

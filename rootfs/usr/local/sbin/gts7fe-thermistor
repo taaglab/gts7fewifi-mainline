@@ -1,0 +1,75 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""SM-T733 battery thermistor (protected29: PMK8350 ADC channel 0x14b).
+
+Mainline reports this channel through its generic 100k NTC table. This undoes
+that table to recover the voltage, then applies Samsung's own table from the
+stock device tree (battery,temp_table_adc/data). Samsung's driver scaled the
+raw code (full ratio 0x4000) by 0x70e4, so its table is in those units:
+real voltage * 0x4000 / 0x70e4. Read-only.
+"""
+import glob
+import sys
+
+R_PULLUP, VREF_UV = 100000, 1875000
+STOCK_SCALE = 0x4000 / 0x70E4
+# Linux adcmap7_100k: (ohms, reported value), generated from qcom-vadc-common.c
+KERNEL = [(4250657, -40960), (3962085, -39936), (3694875, -38912), (3447322, -37888), (3217867, -36864), (3005082, -35840), (2807660, -34816), (2624405, -33792), (2454218, -32768), (2296094, -31744), (2149108, -30720), (2012414, -29696), (1885232, -28672), (1766846, -27648), (1656598, -26624), (1553884, -25600), (1458147, -24576), (1368873, -23552), (1285590, -22528), (1207863, -21504), (1135290, -20480), (1067501, -19456), (1004155, -18432), (944935, -17408), (889550, -16384), (837731, -15360), (789229, -14336), (743813, -13312), (701271, -12288), (661405, -11264), (624032, -10240), (588982, -9216), (556100, -8192), (525239, -7168), (496264, -6144), (469050, -5120), (443480, -4096), (419448, -3072), (396851, -2048), (375597, -1024), (355598, 0), (336775, 1024), (319052, 2048), (302359, 3072), (286630, 4096), (271806, 5120), (257829, 6144), (244646, 7168), (232209, 8192), (220471, 9216), (209390, 10240), (198926, 11264), (189040, 12288), (179698, 13312), (170868, 14336), (162519, 15360), (154622, 16384), (147150, 17408), (140079, 18432), (133385, 19456), (127046, 20480), (121042, 21504), (115352, 22528), (109960, 23552), (104848, 24576), (100000, 25600), (95402, 26624), (91038, 27648), (86897, 28672), (82965, 29696), (79232, 30720), (75686, 31744), (72316, 32768), (69114, 33792), (66070, 34816), (63176, 35840), (60423, 36864), (57804, 37888), (55312, 38912), (52940, 39936), (50681, 40960), (48531, 41984), (46482, 43008), (44530, 44032), (42670, 45056), (40897, 46080), (39207, 47104), (37595, 48128), (36057, 49152), (34590, 50176), (33190, 51200), (31853, 52224), (30577, 53248), (29358, 54272), (28194, 55296), (27082, 56320), (26020, 57344), (25004, 58368), (24033, 59392), (23104, 60416), (22216, 61440), (21367, 62464), (20554, 63488), (19776, 64512), (19031, 65536), (18318, 66560), (17636, 67584), (16982, 68608), (16355, 69632), (15755, 70656), (15180, 71680), (14628, 72704), (14099, 73728), (13592, 74752), (13106, 75776), (12640, 76800), (12192, 77824), (11762, 78848), (11350, 79872), (10954, 80896), (10574, 81920), (10209, 82944), (9858, 83968), (9521, 84992), (9197, 86016), (8886, 87040), (8587, 88064), (8299, 89088), (8023, 90112), (7757, 91136), (7501, 92160), (7254, 93184), (7017, 94208), (6789, 95232), (6570, 96256), (6358, 97280), (6155, 98304), (5959, 99328), (5770, 100352), (5588, 101376), (5412, 102400), (5243, 103424), (5080, 104448), (4923, 105472), (4771, 106496), (4625, 107520), (4484, 108544), (4348, 109568), (4217, 110592), (4090, 111616), (3968, 112640), (3850, 113664), (3736, 114688), (3626, 115712), (3519, 116736), (3417, 117760), (3317, 118784), (3221, 119808), (3129, 120832), (3039, 121856), (2952, 122880), (2868, 123904), (2787, 124928), (2709, 125952), (2633, 126976), (2560, 128000), (2489, 129024), (2420, 130048)]
+# Samsung: (stock-scaled microvolts, tenths of a degree C), ascending voltage
+SAMSUNG = [(75073, 900), (88704, 850), (104344, 800), (122288, 750), (143678, 700), (168265, 650), (197141, 600), (230956, 550), (269111, 500), (313089, 450), (362788, 400), (416327, 350), (474972, 300), (535908, 250), (599745, 200), (661288, 150), (723216, 100), (780966, 50), (833107, 0), (879676, -50), (918246, -100), (951729, -150), (978602, -200)]
+
+
+def interp(x, points):
+    """points: (x, y) with ascending x. Returns None outside the table."""
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x0 <= x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return None
+
+
+def kernel_to_uv(reported):
+    ohms = interp(reported, [(y, r) for r, y in KERNEL])
+    return None if ohms is None else VREF_UV * ohms / (ohms + R_PULLUP)
+
+
+def battery_c(reported):
+    uv = kernel_to_uv(reported)
+    tenths = None if uv is None else interp(uv * STOCK_SCALE, SAMSUNG)
+    return None if tenths is None else tenths / 10
+
+
+def channels():
+    found = {}
+    for path in glob.glob("/sys/bus/iio/devices/iio:device*/in_temp*_input"):
+        for name in ("bat_thm", "chg_thm", "blkt_thm", "gpio1_pu2", "gpio2_pu2", "gpio3_pu2"):
+            if name in path:
+                found[name] = path
+    return found
+
+
+def read_battery_c():
+    """Battery temperature in C, or None if unavailable or implausible."""
+    found = channels()
+    path = found.get("bat_thm") or found.get("gpio2_pu2")
+    if not path:
+        return None
+    try:
+        with open(path) as f:
+            return battery_c(int(f.read()))
+    except (OSError, ValueError):
+        return None
+
+
+def main():
+    if not channels():
+        sys.exit("no ADC thermistor channels (needs protected29)")
+    for name, path in sorted(channels().items()):
+        with open(path) as f:
+            reported = int(f.read())
+        uv = kernel_to_uv(reported)
+        extra = f"  battery {battery_c(reported)} C" if name in ("bat_thm", "gpio2_pu2") else ""
+        print(f"{name}: kernel {reported}  voltage {None if uv is None else round(uv)} uV{extra}")
+
+
+if __name__ == "__main__":
+    main()

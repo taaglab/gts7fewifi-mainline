@@ -1,0 +1,103 @@
+Subject: [PATCH 14/14] DIAGNOSTIC: GENI UART experiments on 0x994000
+
+Left over from before Bluetooth was found to be on uart7 (0x99c000). Candidate to drop.
+
+---
+diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -97,6 +97,15 @@
+ #define CTS_RTS_SORTED			BIT(1)
+ #define RX_TX_CTS_RTS_SORTED		(RX_TX_SORTED | CTS_RTS_SORTED)
+ 
++/* SM-T733 UART self-test: off by default; applied on serial-port reopen.
++ * This is a diagnostic: the WCN6750 does NOT receive commands in loopback.
++ */
++static bool s7fe_geni_internal_loopback;
++module_param_named(s7fe_geni_internal_loopback,
++			   s7fe_geni_internal_loopback, bool, 0644);
++MODULE_PARM_DESC(s7fe_geni_internal_loopback,
++			 "SM-T733 UART TX-to-RX self-test on next port reopen");
++
+ /* UART pin swap value */
+ #define DEFAULT_IO_MACRO_IO0_IO1_MASK	GENMASK(3, 0)
+ #define IO_MACRO_IO0_SEL		0x3
+@@ -1022,8 +1031,6 @@
+ 	if (qcom_geni_serial_secondary_active(uport))
+ 		qcom_geni_serial_stop_rx_dma(uport);
+ 
+-	geni_se_setup_s_cmd(&port->se, UART_START_READ, UART_PARAM_RFR_OPEN);
+-
+ 	if (!port->rx_dma_addr) {
+ 		dev_err(uport->dev, "RX DMA buffer not mapped\n");
+ 		return;
+@@ -1031,7 +1038,25 @@
+ 
+ 	dma_sync_single_for_device(uport->dev->parent, port->rx_dma_addr,
+ 				   DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
+-	geni_se_rx_init_dma(&port->se, port->rx_dma_addr, DMA_RX_BUF_SIZE);
++
++	/* Samsung 5.4 arms DMA before issuing UART_START_READ. Test that
++	 * ordering exclusively on SM-T733's WCN6750 UART; keep the native
++	 * ordering for every other GENI port.
++	 */
++	if (uport->mapbase == 0x994000 &&
++	    of_machine_is_compatible("samsung,gts7fewifi")) {
++		dev_info_once(uport->dev,
++			      "SM-T733 GENI RX order: DMA before START_READ\n");
++		geni_se_rx_init_dma(&port->se, port->rx_dma_addr,
++				    DMA_RX_BUF_SIZE);
++		geni_se_setup_s_cmd(&port->se, UART_START_READ,
++				    UART_PARAM_RFR_OPEN);
++	} else {
++		geni_se_setup_s_cmd(&port->se, UART_START_READ,
++				    UART_PARAM_RFR_OPEN);
++		geni_se_rx_init_dma(&port->se, port->rx_dma_addr,
++				    DMA_RX_BUF_SIZE);
++	}
+ }
+ 
+ static void qcom_geni_serial_handle_rx_dma(struct uart_port *uport, bool drop)
+@@ -1370,9 +1395,15 @@
+ 		pin_swap &= ~DEFAULT_IO_MACRO_IO0_IO1_MASK;
+ 		pin_swap |= IO_MACRO_IO0_SEL;
+ 	}
+-	/* Configure this register if RX-TX, CTS-RTS pins are swapped */
+-	if (port->rx_tx_swap || port->cts_rts_swap)
++	/* Restore Samsung routing for the SM-T733 Bluetooth UART. */
++	if (uport->mapbase == 0x994000 &&
++	    of_machine_is_compatible("samsung,gts7fewifi")) {
++		writel(0x431c, uport->membase + SE_UART_IO_MACRO_CTRL);
++		dev_info(uport->dev, "SM-T733 Bluetooth GENI routing: %#x -> %#x\n",
++			 pin_swap, readl(uport->membase + SE_UART_IO_MACRO_CTRL));
++	} else if (port->rx_tx_swap || port->cts_rts_swap) {
+ 		writel(pin_swap, uport->membase + SE_UART_IO_MACRO_CTRL);
++	}
+ 
+ 	/*
+ 	 * Make an unconditional cancel on the main sequencer to reset
+@@ -1571,9 +1602,21 @@
+ 		WRITE_ONCE(port->poll_timeout_us, timeout);
+ 	}
+ 
+-	if (!uart_console(uport))
+-		writel(port->loopback,
+-				uport->membase + SE_UART_LOOPBACK_CFG);
++	if (!uart_console(uport)) {
++		if (uport->mapbase == 0x994000 &&
++		    of_machine_is_compatible("samsung,gts7fewifi")) {
++			bool selftest = READ_ONCE(s7fe_geni_internal_loopback);
++
++			writel(selftest ? RX_TX_SORTED : 0,
++			       uport->membase + SE_UART_LOOPBACK_CFG);
++			dev_info_ratelimited(uport->dev,
++			  "SM-T733 GENI TX-RX internal loopback: %u\n",
++			  selftest);
++		} else {
++			writel(port->loopback,
++			       uport->membase + SE_UART_LOOPBACK_CFG);
++		}
++	}
+ 	writel(tx_trans_cfg, uport->membase + SE_UART_TX_TRANS_CFG);
+ 	writel(tx_parity_cfg, uport->membase + SE_UART_TX_PARITY_CFG);
+ 	writel(rx_trans_cfg, uport->membase + SE_UART_RX_TRANS_CFG);

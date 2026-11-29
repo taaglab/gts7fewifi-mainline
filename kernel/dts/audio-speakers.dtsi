@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/gpio/gpio.h>
+// Physical mappings from Samsung SM-T733 saved live 5.4 DT.
+// Output is gated by verified Samsung protection/calibration and DSP routing.
+/ {
+    gts7fe_amp_supply: amp-supply {
+        compatible = "regulator-fixed";
+        regulator-name = "gts7fe-stock-amp-dummy";
+        regulator-always-on;
+    };
+};
+&tlmm {
+    gts7fe_amp_pins: amp-pins-state {
+        pins = "gpio6", "gpio55";
+        function = "gpio";
+        bias-pull-up;
+    };
+};
+&i2c1 {
+    status = "okay";
+    clock-frequency = <400000>;
+    pinctrl-0 = <&qup_i2c1_data_clk>, <&gts7fe_amp_pins>;
+    amp_left: amplifier@30 {
+        compatible = "cirrus,cs35l45";
+        reg = <0x30>;
+        #sound-dai-cells = <1>;
+        sound-name-prefix = "Left";
+        reset-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
+        interrupt-parent = <&tlmm>;
+        interrupts = <55 IRQ_TYPE_LEVEL_LOW>;
+        vdd-a-supply = <&gts7fe_amp_supply>;
+        vdd-batt-supply = <&gts7fe_amp_supply>;
+        cirrus,asp-sdout-hiz-ctrl = <3>;
+        cirrus,gpio-ctrl1 { gpio-ctrl = <2>; };
+        cirrus,gpio-ctrl2 { gpio-ctrl = <2>; };
+    };
+    amp_right: amplifier@31 {
+        compatible = "cirrus,cs35l45";
+        reg = <0x31>;
+        #sound-dai-cells = <1>;
+        sound-name-prefix = "Right";
+        reset-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
+        interrupt-parent = <&tlmm>;
+        interrupts = <55 IRQ_TYPE_LEVEL_LOW>;
+        vdd-a-supply = <&gts7fe_amp_supply>;
+        vdd-batt-supply = <&gts7fe_amp_supply>;
+        cirrus,asp-sdout-hiz-ctrl = <3>;
+        cirrus,gpio-ctrl1 { gpio-ctrl = <2>; };
+        cirrus,gpio-ctrl2 { gpio-ctrl = <2>; };
+    };
+};
+&qup_i2c1_data_clk { drive-strength = <2>; bias-disable; };
+&lpass_tlmm {
+    gts7fe_quat_sclk: quat-sclk-state {
+        pins = "gpio0";
+        function = "qua_mi2s_sclk";
+        drive-strength = <16>;
+        bias-disable;
+        output-high;
+    };
+    gts7fe_quat_ws: quat-ws-state {
+        pins = "gpio1";
+        function = "qua_mi2s_ws";
+        drive-strength = <16>;
+        bias-disable;
+        output-high;
+    };
+    gts7fe_quat_data: quat-data-state {
+        pins = "gpio2";
+        function = "qua_mi2s_data";
+        drive-strength = <16>;
+        bias-disable;
+        output-high;
+    };
+    /* Stock aud_active also muxes QUAT SD1 (quat_tdm_sd1_active, func2). */
+    gts7fe_quat_data1: quat-data1-state {
+        pins = "gpio3";
+        function = "qua_mi2s_data";
+        drive-strength = <16>;
+        bias-disable;
+        output-high;
+    };
+};
+&q6afedai {
+    pinctrl-names = "default";
+    pinctrl-0 = <&gts7fe_quat_sclk>, <&gts7fe_quat_ws>, <&gts7fe_quat_data>, <&gts7fe_quat_data1>;
+    quat-tdm-rx@48 {
+        reg = <QUATERNARY_TDM_RX_0>;
+        qcom,tdm-sync-mode = <0>;
+        qcom,tdm-sync-src = <1>;
+        qcom,tdm-data-out = <0>;
+        qcom,tdm-invert-sync = <0>;
+        qcom,tdm-data-delay = <1>;
+        qcom,tdm-data-align = <0>;
+    };
+};
+&sound {
+    mm2-dai-link {
+        link-name = "MultiMedia2";
+        cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>; };
+    };
+    quat-dai-link {
+        link-name = "QUAT TDM Speakers";
+        cpu { sound-dai = <&q6afedai QUATERNARY_TDM_RX_0>; };
+        platform { sound-dai = <&q6routing>; };
+        codec { sound-dai = <&amp_left 0>, <&amp_right 0>; };
+    };
+};

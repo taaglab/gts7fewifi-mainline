@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * SM-T733 PD / charge-pump probe buses (read-only investigation).
+ * From the saved stock DT (live-merged.dtb):
+ *   QUP1 SE8 (i2c@a80000): gpio32/33 qup10, 2 mA, pull-up, 400 kHz.
+ *     SM5714 USB-PD controller "usbpd-sm5714" at 0x33 (INT = tlmm gpio142).
+ *   QUP1 SE9 (i2c@a84000): gpio36/37 qup11, 2 mA, pull-up (stock 1 MHz, probed at 400 kHz).
+ *     SM5440 direct-charge pump at 0x63.
+ * No child nodes: nothing binds to the chips and the kernel never talks to them.
+ * Both controllers are "samsung,manual-probe": not started at boot, exactly like
+ * the SM5714 fuel-gauge bus (battery-i2c.dtsi). Userspace binds them after boot.
+ */
+&qup_i2c8_data_clk {
+    drive-strength = <2>;
+    bias-pull-up;
+};
+
+&qup_i2c9_data_clk {
+    drive-strength = <2>;
+    bias-pull-up;
+};
+
+&i2c8 {
+    clock-frequency = <400000>;
+    samsung,manual-probe;
+    status = "okay";
+};
+
+&i2c9 {
+    clock-frequency = <400000>;
+    samsung,manual-probe;
+    status = "okay";
+};

@@ -1,0 +1,23 @@
+=== main.conf non-comment
+[General]
+Privacy = device
+JustWorksRepairing = always
+Class = 0x000100
+FastConnectable = true
+[BR]
+[LE]
+[GATT]
+[CSIS]
+[AVDTP]
+[AVRCP]
+[Policy]
+[AdvMon]
+=== gdm3 daemon.conf non-comment
+[daemon]
+WaylandEnable=true
+PreferredDisplayServer=wayland
+AutomaticLoginEnable=false
+InitialSetupEnable=false
+[security]
+[xdmcp]
+Enable=false

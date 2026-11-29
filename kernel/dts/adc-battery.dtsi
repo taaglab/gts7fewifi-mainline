@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * SM-T733 battery / charger thermistors on the PMK8350 ADC (read-only sensing).
+ * Channels and settings from the saved stock DT (live-merged.dtb, vadc@3100):
+ *   0x14a chg_thm, 0x14b bat_thm, 0x14c blkt_thm  (PMIC SID 1, GPIO1-3 with 100k pull-up)
+ *   ratiometric, hw-settle 200 us, no pre-scaling.
+ */
+&pmk8350_vadc {
+    status = "okay";
+
+    channel@14a {
+        reg = <0x14a>;
+        label = "chg_thm";
+        qcom,ratiometric;
+        qcom,hw-settle-time = <200>;
+        qcom,pre-scaling = <1 1>;
+    };
+
+    channel@14b {
+        reg = <0x14b>;
+        label = "bat_thm";
+        qcom,ratiometric;
+        qcom,hw-settle-time = <200>;
+        qcom,pre-scaling = <1 1>;
+    };
+
+    channel@14c {
+        reg = <0x14c>;
+        label = "blkt_thm";
+        qcom,ratiometric;
+        qcom,hw-settle-time = <200>;
+        qcom,pre-scaling = <1 1>;
+    };
+};

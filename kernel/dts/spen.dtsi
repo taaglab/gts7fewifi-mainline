@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * S Pen: Wacom W9021 EMR digitizer on QUP I2C13 (0xa94000), address 0x56,
+ * from the saved stock SM-T733 DT (wacom@56, "wacom,w90xx"):
+ * AVDD = PM8350C L13 3.3 V, IRQ = TLMM 39 (level low, input, no bias),
+ * FWE (flash enable) = TLMM 38, held low; wacom,invert = <1 0 1>.
+ * Read-only driver: never writes to the controller, never flashes firmware.
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&apps_rsc {
+    regulators-1 {
+        vreg_l13c_epen: ldo13 {
+            /* pmic5_pldo: 1.504 V + n * 8 mV. 3.300 V is off-grid and made the
+             * whole PM8350C group fail (-22, protected12/13); nearest step up. */
+            regulator-min-microvolt = <3304000>;
+            regulator-max-microvolt = <3304000>;
+            regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+        };
+    };
+};
+
+&qup_i2c13_data_clk {
+    drive-strength = <2>;
+    bias-pull-up;
+};
+
+&tlmm {
+    gts7fe_epen_default: epen-default-state {
+        int-pins {
+            pins = "gpio39";
+            function = "gpio";
+            input-enable;
+            bias-disable;
+        };
+        fwe-pins {
+            pins = "gpio38";
+            function = "gpio";
+            drive-strength = <2>;
+            bias-disable;
+            output-low;
+        };
+    };
+};
+
+&i2c13 {
+    clock-frequency = <400000>;
+    /* Never started at boot (protected12 lost UFS/USB); bound by hand after boot. */
+    samsung,manual-probe;
+    status = "okay";
+
+    digitizer@56 {
+        compatible = "samsung,gts7fe-w9021";
+        reg = <0x56>;
+        interrupts-extended = <&tlmm 39 IRQ_TYPE_LEVEL_LOW>;
+        avdd-supply = <&vreg_l13c_epen>;
+        flash-enable-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
+        pinctrl-names = "default";
+        pinctrl-0 = <&gts7fe_epen_default>;
+        samsung,x-invert;
+        samsung,xy-switch;
+        /* 167 x 267 mm panel vs 16622 x 26596 after the xy switch: ~100/mm. */
+        samsung,units-per-mm = <100>;
+    };
+};

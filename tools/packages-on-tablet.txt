@@ -1,0 +1,32 @@
+2026-11-21 Commandline: apt-get install -y gir1.2-ayatanaappindicator3-0.1
+2026-11-23 Commandline: apt-get install -y wireless-regdb
+2026-11-23 Commandline: apt-get install -y hexagonrpcd
+2026-11-23 Commandline: apt-get purge -y droid-juicer
+2026-11-23 Commandline: apt-get purge -y qbootctl qcom-phone-utils make-dynpart-mappings mkbootimg initramfs-tools initramfs-tools-core initramfs-tools-bin klibc-utils libklibc dracut-install linux-base
+2026-11-24 Commandline: apt-get -y -t trixie-backports install --no-install-recommends libcamera-tools
+2026-11-24 Commandline: apt-get -y -t trixie-backports install --no-install-recommends libcamera-ipa
+2026-11-24 Commandline: apt-get -y -t trixie-backports install --no-install-recommends libspa-0.2-libcamera
+2026-11-24 Commandline: apt-get -y install --no-install-recommends --allow-downgrades pipewire=1.4.2-1 pipewire-bin=1.4.2-1 pipewire-pulse=1.4.2-1 pipewire-alsa=1.4.2-1 pipewire-audio=1.4.2-1 libpipewire-0.3-0t64=1.4.2-1 libpipewire-0.3-modules=1.4.2-1 libpipewire-0.3-dev=1.4.2-1 libspa-0.2-modules=1.4.2-1 libspa-0.2-bluetooth=1.4.2-1 libspa-0.2-dev=1.4.2-1 gstreamer1.0-pipewire=1.4.2-1 libspa-0.2-libcamera-
+2026-11-24 Commandline: apt-get -y -t trixie-backports install --no-install-recommends libcamera-dev
+2026-11-24 Commandline: apt-get -y install --no-install-recommends libdbus-1-dev
+2026-11-24 Commandline: apt-get -y -t trixie-backports install --no-install-recommends python3-libcamera
+2026-11-24 Commandline: apt-get -y install --no-install-recommends i2c-tools
+2026-11-24 Commandline: apt-get install -y -q --only-upgrade -o Dpkg::Options::=--force-confold base-files chatgpt chromium-common chromium-sandbox chromium gir1.2-javascriptcoregtk-4.1 gir1.2-webkit2-4.1 libbrlapi0.8 libc-bin libc-dev-bin libc6-dev libc6 libfreetype6 libgd3 libgpgme11t64 libgpgmepp6t64 libgssapi-krb5-2 libjavascriptcoregtk-4.1-0 libjavascriptcoregtk-6.0-1 libk5crypto3 libkrb5-3 libkrb5support0 libnghttp2-14 libopenexr-3-1-30 libparted2t64 libssl-dev libssl3t64 libwebkit2gtk-4.1-0 libwebkitgtk-6.0-4 libzstd-dev libzstd1 linux-libc-dev openssl-provider-legacy openssl parted patch python3-brlapi python3-pygments sudo zstd
+2026-11-24 Commandline: apt-get install -y -q minisign
+2026-11-25 Commandline: apt-get install -y --no-install-recommends vulkan-tools
+2026-11-25 Commandline: apt-get install -y --no-install-recommends flatpak rsync
+2026-11-25 Commandline: apt-get install -y -qq build-essential clang libclang-dev libevdev-dev libasound2-dev pkg-config libssl-dev libvulkan-dev vulkan-tools glslc spirv-headers glslang-tools libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-layer-shell0 libgtk-layer-shell-dev patchelf cmake libopenblas-dev unzip
+2026-11-25 Commandline: apt-get install -y -q --reinstall --no-install-recommends -o Dpkg::Options::=--force-confold cmake=3.31.6-2 cmake-data=3.31.6-2 gir1.2-glib-2.0-dev=2.84.4-3~deb13u5 glslc=2025.2-1 icu-devtools=76.1-4 libatspi2.0-dev=2.56.2-1+deb13u2 libayatana-appindicator3-dev=0.5.94-1 libbrotli-dev=1.1.0-2+deb13u1 libclang-19-dev=1:19.1.7-3+b1 libdbusmenu-glib-dev=18.10.20180917~bzr492+repack1-4 libepoxy-dev=1.5.10-2 libfontconfig-dev=2.15.0-2.3 libgdk-pixbuf2.0-bin=2.42.12+dfsg-4+deb13u1 libgtk-3-dev=3.24.49-3 libharfbuzz-dev=10.2.0-1+deb13u1 libice-dev=2:1.1.1-1 libicu-dev=76.1-4 libkadm5clnt-mit12=1.21.3-5+deb13u2 libkdb5-10t64=1.21.3-5+deb13u2 liblzma-dev=5.8.1-1+deb13u2 libpng-dev=1.6.48-1+deb13u6 librsvg2-dev=2.60.0+dfsg-1+deb13u1 libshaderc1=2025.2-1 libtiff-dev=4.7.0-3+deb13u3 libwebkit2gtk-4.1-dev=2.54.3-1~deb13u1 patchelf=0.18.0-1.4 pango1.0-tools=1.56.3-1 spirv-headers=1.6.1+1.4.309.0-1
+2026-11-26 Commandline: apt-get -y purge chromium chromium-common chromium-sandbox
+
+# versions
+bluez 5.82-1.1
+geoclue-2.0 2.7.2-2
+gnome-shell 48.7-0+deb13u2
+hexagonrpcd 0.3.2-2
+iio-sensor-proxy 
+libcamera-ipa 0.7.1-1~bpo13+1
+libspa-0.2-libcamera 
+mesa-vulkan-drivers 25.0.7-2+deb13u1
+pipewire 1.4.2-1
+wireplumber 0.5.8-2

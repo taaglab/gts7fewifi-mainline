@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# SM-T733: the merged root (dm "s7fe-root") is assembled by the BOOT initramfs
+# before udev runs, so libdevmapper's udev cookie never exists and 55-dm.rules
+# would ignore the device. Mark it as properly activated so the normal disk rules
+# (blkid, /dev/disk/by-*, udisks/Disks) apply to it.
+SUBSYSTEM=="block", KERNEL=="dm-[0-9]*", ACTION=="add|change", ATTR{dm/name}=="s7fe-root", ENV{DM_UDEV_PRIMARY_SOURCE_FLAG}="1", ENV{DM_UDEV_RULES_VSN}="2"

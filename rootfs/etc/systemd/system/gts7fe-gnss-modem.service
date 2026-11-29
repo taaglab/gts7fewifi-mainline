@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733 modem for GPS on mainline (read-only rmtfs, tqftpserv) - started on demand by gts7fe-gnssd
+ConditionKernelVersion=>=7
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gts7fe-gnss-modem
+KillMode=control-group
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=10

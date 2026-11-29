@@ -1,0 +1,6 @@
+# SM-T733 S Pen (Wacom W9021, gts7fe-w9021 driver): axis resolution for libinput.
+# Panel 167 x 267 mm (portrait); digitizer X 0..16622, Y 0..26596 after the xy switch
+# => ~99.5 and ~99.6 units/mm. libinput ignores tablets without a resolution.
+evdev:name:Wacom W9021 S Pen:*
+ EVDEV_ABS_00=::100
+ EVDEV_ABS_01=::100

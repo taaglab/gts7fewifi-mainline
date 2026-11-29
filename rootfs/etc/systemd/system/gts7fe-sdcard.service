@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733 mainline: check and mount the microSD card (/mnt/sdcard, from /etc/fstab)
+# Mainline boots with fstab=no, so the fstab entry is not turned into a mount unit.
+ConditionKernelVersion=>=7
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/gts7fe-sdcard-mount
+ExecStop=-/bin/umount /mnt/sdcard
+
+[Install]
+WantedBy=multi-user.target

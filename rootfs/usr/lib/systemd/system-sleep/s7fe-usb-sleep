@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# The USB rescue-console gadget pins a600000.ssusb in peripheral mode, which
+# keeps the controller runtime-active and holds its wakeup source forever,
+# blocking suspend. Release it while asleep, only when no cable is attached.
+D=/sys/devices/platform/soc/a600000.ssusb
+G=/sys/kernel/config/usb_gadget/s7fe_rescue/UDC
+STATE=/run/s7fe-usb-sleep
+[ -w "$D/mode" ] || exit 0
+case "$1" in
+  pre)
+    [ "$(cat $D/mode)" = peripheral ] || exit 0
+    [ "$(cat /sys/class/udc/a600000.dwc3/state 2>/dev/null)" = "not attached" ] || exit 0
+    cat "$G" 2>/dev/null > "$STATE"
+    echo none > "$D/mode" ;;
+  post)
+    [ -e "$STATE" ] || exit 0
+    echo peripheral > "$D/mode"; sleep 1
+    udc=$(cat "$STATE"); [ -n "$udc" ] && [ -z "$(cat $G)" ] && echo "$udc" > "$G"
+    rm -f "$STATE" ;;
+esac
+exit 0

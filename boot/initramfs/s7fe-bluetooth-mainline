@@ -1,0 +1,487 @@
+# SPDX-License-Identifier: GPL-2.0-only
+import concurrent.futures
+import ctypes
+import fcntl
+import hashlib
+import os
+import pty
+import signal
+import socket
+from pathlib import Path
+import re
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+import threading
+import tty
+
+FIRMWARE = Path("/lib/firmware")
+DIGESTS = {
+    "msbtfw11.mbn": "e26e4d284748b07fecccf5f5bd388561cb4b21142648468d3ca3ca41b0fa1366",
+    "msnv11.bin": "9708267c90a47854e91221e1478ea885bece810e079d85413c4a4163f490c581",
+}
+PATCH_COMMAND = 0xfc00
+SEGMENT_SIZE = 243
+
+def read_matching(name):
+    data = (FIRMWARE / name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != DIGESTS[name]:
+        raise RuntimeError(f"Stock image mismatch: {name}")
+    return data
+
+def prepare_nvm(source, address):
+    nvm = bytearray(source)
+    if nvm[0] != 2 or int.from_bytes(nvm[1:4], "little") != len(nvm) - 4:
+        raise RuntimeError("Unexpected NVM format")
+    pos = 4
+    edited = set()
+    while pos < len(nvm):
+        tag, size = struct.unpack_from("<HH", nvm, pos)
+        start = pos + 12
+        pos = start + size
+        if pos > len(nvm):
+            raise RuntimeError("Truncated NVM tag")
+        if tag == 2 and size == 6:
+            nvm[start:pos] = address[::-1]
+            edited.add(tag)
+        elif tag == 17 and size == 6:
+            # The stock H4 transport works at 3 Mbps. Keep controller-side IBS off.
+            nvm[start] &= 0x7f
+            nvm[start + 1] = 0x0e
+            edited.add(tag)
+        elif tag == 27 and size == 11:
+            nvm[start] &= 0xfe
+            edited.add(tag)
+    if edited != {2, 17, 27}:
+        raise RuntimeError("Expected address and UART NVM tags are missing")
+    return nvm
+
+class HciUart:
+    def __init__(self, fd):
+        self.fd = fd
+        self.pending = bytearray()
+
+    def send(self, opcode, params):
+        packet = struct.pack("<BHB", 1, opcode, len(params)) + params
+        if os.write(self.fd, packet) != len(packet):
+            raise RuntimeError(f"Incomplete write for HCI opcode {opcode:#06x}")
+        termios.tcdrain(self.fd)
+
+    def response(self, opcode, command_id=None, vendor=None, timeout=2):
+        deadline = time.monotonic() + timeout
+        while True:
+            while len(self.pending) >= 3:
+                if self.pending[0] == 0xfd:
+                    del self.pending[0]
+                    self.send_control(b"\xfc")
+                    continue
+                if self.pending[0] != 4:
+                    del self.pending[0]
+                    continue
+                length = 3 + self.pending[2]
+                if len(self.pending) < length:
+                    break
+                event = bytes(self.pending[:length])
+                del self.pending[:length]
+                if event[1] == 0xff and vendor and event[3:] == vendor:
+                    return b""
+                if event[1] != 0x0e or len(event) < 7 or event[4:6] != struct.pack("<H", opcode):
+                    continue
+                if event[6]:
+                    raise RuntimeError(f"HCI opcode {opcode:#06x}, subcommand {command_id!r}, status {event[6]:#04x}")
+                result = event[7:]
+                if command_id is None or result[:1] == bytes([command_id]):
+                    return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
+                raise RuntimeError(f"No HCI response for opcode {opcode:#06x}, subcommand {command_id!r}")
+            self.pending.extend(os.read(self.fd, 4096))
+
+    def command(self, opcode, params=b"", command_id=None, vendor=None):
+        self.send(opcode, params)
+        return self.response(opcode, command_id, vendor)
+
+    def send_control(self, value):
+        write_all(self.fd, value, time.monotonic() + 2)
+
+    def wake(self):
+        self.send_control(b"\xfd")
+        deadline = time.monotonic() + 0.12
+        while time.monotonic() < deadline:
+            if not select.select([self.fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                return
+            incoming = os.read(self.fd, 1024)
+            for value in incoming:
+                if value == 0xfd:
+                    self.send_control(b"\xfc")
+            if 0xfc in incoming:
+                return
+
+    def download(self, data, name, ack_every_segment):
+        for offset in range(0, len(data), SEGMENT_SIZE):
+            segment = data[offset:offset + SEGMENT_SIZE]
+            self.send(PATCH_COMMAND, bytes([0x1e, len(segment)]) + segment)
+            if ack_every_segment or offset + len(segment) == len(data):
+                self.response(PATCH_COMMAND, 0x1e, timeout=4)
+            else:
+                time.sleep(0.001)
+        print(f"Controller acknowledged {name} ({len(data)} bytes)", flush=True)
+
+    def build(self):
+        payload = self.command(PATCH_COMMAND, b"\x20", 0x20)
+        if len(payload) < 2 or len(payload) != payload[1] + 2:
+            raise RuntimeError("Invalid controller build response")
+        return payload[2:].decode("ascii")
+
+WAKE = b"\xfd"
+ACK = b"\xfc"
+SLEEP = b"\xfe"
+HEADER_LENGTHS = {2: 4, 3: 3, 4: 2, 5: 4}
+# msm_geni_serial UART power votes (include/uapi/linux/msm_geni_serial.h).
+# While the clock vote is held the driver keeps a wakeup source active, which
+# blocks system suspend. Release it whenever both ends of the in-band-sleep
+# link are asleep; the driver then arms an RX wake IRQ and injects the
+# DT "qcom,wakeup-byte" (0xFD == WAKE) when the controller wants to talk.
+GENI_TIOCPMGET = 0x54ED
+GENI_TIOCPMPUT = 0x54EE
+# Fallback if the controller never sends SLEEP after its last traffic.
+PEER_IDLE_SECONDS = 10.0
+
+def write_all(fd, data, deadline):
+    while data:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+            raise RuntimeError("Bluetooth transport write timed out")
+        try:
+            written = os.write(fd, data)
+        except BlockingIOError:
+            continue
+        if written <= 0:
+            raise RuntimeError("Bluetooth transport write made no progress")
+        data = data[written:]
+
+class Bridge:
+    def __init__(self, uart, master):
+        self.uart = uart
+        self.master = master
+        self.receive = bytearray()
+        self.pending = bytearray()
+        self.awake = False
+        self.waiting = False
+        self.retries = 0
+        self.deadline = None
+        self.invalid = 0
+        self.uart_voted = True  # main() takes the initial TIOCPMGET vote
+        self.peer_awake = True
+        self.last_rx = time.monotonic()
+        self.releases = 0
+
+    def send_uart(self, data):
+        self.vote(True)
+        write_all(self.uart, data, time.monotonic() + 2)
+
+    def vote(self, on):
+        # Mainline startup holds runtime PM until tty close. This candidate
+        # deliberately keeps the UART awake; suspend is not supported yet.
+        return
+
+    def maybe_release(self):
+        if not (self.awake or self.waiting or self.pending or self.peer_awake):
+            self.vote(False)
+
+    def queue_host_data(self, data):
+        self.pending.extend(data)
+        if len(self.pending) > 256 * 1024:
+            raise RuntimeError("Bluetooth transport queue exceeded its limit")
+        if self.awake:
+            self.flush_outgoing()
+        elif not self.waiting:
+            self.request_wake()
+
+    def request_wake(self):
+        self.send_uart(WAKE)
+        self.waiting = True
+        self.retries += 1
+        self.deadline = time.monotonic() + 0.1
+
+    def flush_outgoing(self):
+        if self.pending:
+            self.send_uart(self.pending)
+            self.pending.clear()
+        self.deadline = time.monotonic() + 0.2
+
+    def on_timer(self):
+        if self.waiting:
+            if self.retries >= 12:
+                raise RuntimeError("Qualcomm Bluetooth controller did not acknowledge wake")
+            self.request_wake()
+        elif self.awake:
+            self.send_uart(SLEEP)
+            self.awake = False
+            self.deadline = None
+            self.maybe_release()
+
+    def on_controller_data(self, data):
+        if data:
+            self.last_rx = time.monotonic()
+        self.receive.extend(data)
+        frames = bytearray()
+        while self.receive:
+            packet_type = self.receive[0]
+            if packet_type == WAKE[0]:
+                del self.receive[0]
+                self.peer_awake = True
+                self.send_uart(ACK)
+                continue
+            if packet_type == ACK[0]:
+                del self.receive[0]
+                self.peer_awake = True
+                if self.waiting:
+                    self.waiting = False
+                    self.awake = True
+                    self.retries = 0
+                    self.flush_outgoing()
+                continue
+            if packet_type == SLEEP[0]:
+                del self.receive[0]
+                self.peer_awake = False
+                continue
+            self.peer_awake = True
+            if packet_type not in HEADER_LENGTHS:
+                del self.receive[0]
+                self.invalid += 1
+                if self.invalid <= 5:
+                    print(f"Unexpected UART packet type {packet_type:#04x}", flush=True)
+                continue
+            header_size = HEADER_LENGTHS[packet_type] + 1
+            if len(self.receive) < header_size:
+                break
+            if packet_type in (2, 5):
+                payload_size = int.from_bytes(self.receive[3:5], "little")
+                if packet_type == 5:
+                    payload_size &= 0x3fff
+            else:
+                payload_size = self.receive[header_size - 1]
+            size = header_size + payload_size
+            if len(self.receive) < size:
+                break
+            frames.extend(self.receive[:size])
+            del self.receive[:size]
+        if frames:
+            write_all(self.master, frames, time.monotonic() + 2)
+        self.maybe_release()
+
+    def run(self, child, readiness):
+        while child.poll() is None:
+            if readiness.done():
+                readiness.result()
+            now = time.monotonic()
+            if self.deadline is not None:
+                timeout = max(0, self.deadline - now)
+            elif self.peer_awake:
+                timeout = max(0, self.last_rx + PEER_IDLE_SECONDS - now)
+            else:
+                timeout = 5.0 if readiness.done() else 0.5
+            readable, _, _ = select.select([self.uart, self.master], [], [], timeout)
+            if self.uart in readable:
+                self.on_controller_data(os.read(self.uart, 65536))
+            if self.master in readable:
+                self.queue_host_data(os.read(self.master, 65536))
+            if self.deadline is not None and self.deadline <= time.monotonic():
+                self.on_timer()
+            if (self.peer_awake and self.deadline is None
+                    and time.monotonic() - self.last_rx >= PEER_IDLE_SECONDS):
+                self.peer_awake = False
+                self.maybe_release()
+        raise RuntimeError(f"btattach exited with status {child.returncode}")
+
+def stop(signum, frame):
+    raise SystemExit(0)
+
+def factory_address():
+    factory = subprocess.check_output(
+        ["/usr/sbin/debugfs", "-R", "cat /bluetooth/bt_addr", "/dev/disk/by-partlabel/efs"],
+        stderr=subprocess.DEVNULL,
+        timeout=4,
+    ).strip()
+    if not re.fullmatch(rb"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", factory):
+        raise RuntimeError("Missing Samsung factory Bluetooth address")
+    address = bytes.fromhex(factory.decode().replace(":", ""))
+    if address in (bytes(6), bytes.fromhex("000000005aad")) or address[0] & 1:
+        raise RuntimeError("Invalid Samsung factory Bluetooth address")
+    return address
+
+def configure_uart(fd, baud):
+    settings = termios.tcgetattr(fd)
+    settings[2] |= termios.CLOCAL | termios.CRTSCTS
+    settings[4] = settings[5] = baud
+    termios.tcsetattr(fd, termios.TCSANOW, settings)
+    time.sleep(0.1)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+
+def find_controller(fd):
+    for baud in (termios.B3000000, termios.B115200):
+        configure_uart(fd, baud)
+        uart = HciUart(fd)
+        try:
+            uart.wake()
+            version = uart.command(PATCH_COMMAND, b"\x19", 0x19)
+        except (RuntimeError, BlockingIOError):
+            continue
+        if len(version) != 14 or struct.unpack_from("<IHHI", version, 2)[2:] != (0x0101, 0x40140110):
+            raise RuntimeError("Controller ROM and SoC do not match WCN6750 firmware 11")
+        return uart, baud
+    return None
+
+def power_on_if_unblocked():
+    for entry in Path("/sys/class/rfkill").glob("rfkill*"):
+        if (entry / "name").read_text().strip() == "bt_power":
+            if any((entry / key).read_text().strip() != "0" for key in ("soft", "hard")):
+                raise RuntimeError("Bluetooth radio is blocked")
+            break
+    fd = os.open("/dev/btpower", os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(fd, 0xbfad, 1)
+    finally:
+        os.close(fd)
+    time.sleep(0.2)
+
+def initialize_controller(fd, patch, nvm, address):
+    found = find_controller(fd)
+    if found is None:
+        power_on_if_unblocked()
+        found = find_controller(fd)
+        if found is None:
+            raise RuntimeError("Bluetooth controller did not answer after power-on")
+    uart, baud = found
+    before = uart.build()
+    print(f"Bluetooth controller build at start: {before}", flush=True)
+    if baud == termios.B115200:
+        uart.send(0xfc48, b"\x0e")
+        time.sleep(0.3)
+        found = find_controller(fd)
+        if found is None or found[1] != termios.B3000000:
+            raise RuntimeError("Bluetooth controller did not switch to 3 Mbps")
+        uart = found[0]
+    if re.search(r"[_-]ROM-", before):
+        uart.command(PATCH_COMMAND, bytes.fromhex("2801000000"), 0x28, b"\x00\x28")
+        uart.download(patch, "Samsung MBN RAM patch", ack_every_segment=False)
+        time.sleep(0.04)
+        uart.download(nvm, "Samsung NVM configuration", ack_every_segment=True)
+        uart.command(0xfc17, b"\x14\x00")
+        uart.command(0x0c03)
+    after = uart.build()
+    if after != "BTFW.MOSELLE_C.1.1.0-00447-MSL_PATCHZ-2":
+        raise RuntimeError(f"Unexpected patched controller build: {after}")
+    if uart.command(0x1009) != address[::-1]:
+        uart.command(0xfc14, address)
+    if uart.command(0x1009) != address[::-1]:
+        raise RuntimeError("Factory Bluetooth address did not read back")
+    print(f"Verified {after} and Samsung factory Bluetooth address", flush=True)
+    uart.send_control(SLEEP)
+
+def controller_names():
+    return {entry.name for entry in Path("/sys/class/bluetooth").glob("hci*") if entry.name[3:].isdigit()}
+
+def management_command(index, opcode, params=b""):
+    with socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI) as mgmt:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # Python's HCI socket address only exposes the raw channel on this build.
+        address = struct.pack("=HHH", socket.AF_BLUETOOTH, 0xffff, 3)
+        if libc.bind(mgmt.fileno(), address, len(address)):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        mgmt.sendall(struct.pack("<HHH", opcode, index, len(params)) + params)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            mgmt.settimeout(max(0.001, deadline - time.monotonic()))
+            event = mgmt.recv(4096)
+            if len(event) < 9:
+                continue
+            event_type, event_index, length, command, status = struct.unpack_from("<HHHHB", event)
+            if event_type in (1, 2) and event_index == index and command == opcode and length == len(event) - 6:
+                return status, event[9:]
+        raise TimeoutError(f"Bluetooth management opcode {opcode:#06x} timed out")
+
+def notify_ready(name):
+    endpoint = os.environ["NOTIFY_SOCKET"]
+    if endpoint.startswith("@"):
+        endpoint = "\x00" + endpoint[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(f"READY=1\nSTATUS=Samsung Bluetooth firmware loaded on {name}".encode(), endpoint)
+
+def prepare_adapter(before, address, readiness):
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            new = controller_names() - before
+            if len(new) > 1:
+                raise RuntimeError("More than one new Bluetooth controller appeared")
+            if new:
+                name = new.pop()
+                index = int(name[3:])
+                try:
+                    status, info = management_command(index, 4)
+                except TimeoutError:
+                    status, info = 0xff, b""
+                if status == 0 and info[:6] == address[::-1]:
+                    status, _ = management_command(index, 0x000d, b"\x01")
+                    if status:
+                        raise RuntimeError(f"Enabling Bluetooth LE failed: {status:#04x}")
+                    notify_ready(name)
+                    readiness.set_result(None)
+                    return
+            time.sleep(0.1)
+        raise RuntimeError("Linux Bluetooth adapter did not become ready with the factory address")
+    except (RuntimeError, OSError, KeyError) as error:
+        readiness.set_exception(error)
+
+def bridge_until_stopped(uart, address):
+    before = controller_names()
+    master, slave = pty.openpty()
+    try:
+        tty.setraw(slave)
+        os.set_blocking(master, False)
+        args = ["/usr/bin/stdbuf", "-oL", "-eL", "/usr/bin/btattach",
+                "-B", os.ttyname(slave), "-P", "h4", "-S", "3000000", "-N"]
+        with subprocess.Popen(args) as child:
+            try:
+                readiness = concurrent.futures.Future()
+                threading.Thread(target=prepare_adapter, args=(before, address, readiness), daemon=True).start()
+                Bridge(uart, master).run(child, readiness)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+def main():
+    patch = read_matching("msbtfw11.mbn")
+    if not patch.startswith(b"\x7fELF"):
+        raise RuntimeError("Unexpected Samsung rampatch format")
+    address = factory_address()
+    nvm = prepare_nvm(read_matching("msnv11.bin"), address)
+    if sys.argv[1:] == ["--check-only"]:
+        print("Samsung Bluetooth firmware, NVM and EFS address verified")
+        return
+    signal.signal(signal.SIGTERM, stop)
+    uart = os.open("/dev/ttyHS0", os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(uart, termios.TIOCEXCL)
+        # qcom_geni_serial_startup holds runtime PM until tty close.
+        print("Mainline tty holds UART runtime PM for loader lifetime", flush=True)
+        tty.setraw(uart)
+        initialize_controller(uart, patch, nvm, address)
+        bridge_until_stopped(uart, address)
+    finally:
+        os.close(uart)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

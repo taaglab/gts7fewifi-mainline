@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Mainline base4+: simpledrm reports the panel as the built-in DSI display, so
+# Mutter maps the FT8203 to it and applies the output rotation itself.
+# Measured 2026-11-23 (5-target tap test): identity is correct. The previous
+# matrix "0 1 0 -1 0 1" (for the unmapped None-1 output) is in
+# /var/backups/s7fe-touch/.
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="FT8203 diagnostic touchscreen", ENV{LIBINPUT_CALIBRATION_MATRIX}="1 0 0 0 1 0"

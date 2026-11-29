@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Test native GNOME Shell on the tablet console
+Wants=s7fe-diag-touch.service
+Requires=s7fe-diag-adreno.service
+After=s7fe-diag-adreno.service s7fe-diag-touch.service getty@tty1.service
+Conflicts=s7fe-diag-desktop.service getty@tty1.service
+
+[Service]
+Type=simple
+User=@GTS7FE_USER@
+PAMName=login
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_SESSION_CLASS=user
+Environment=XDG_SEAT=seat0
+Environment=XDG_VTNR=1
+Environment=DRI_PRIME=platform-3d00000_gpu
+StandardInput=tty-fail
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+ExecStart=/bin/sh /run/s7fe-diag-v16/desktop-start.sh native
+TimeoutStopSec=5s

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// base4: describe the built-in 12.4" FT8203 TS124QDM panel (WQXGA, native portrait
+// 1600x2560) for simpledrm. With a "panel" reference the patched simpledrm reports a
+// DSI connector, so GNOME/Mutter treats it as the internal display (auto-rotate,
+// rotation lock, touchscreen mapping), and the physical size replaces the 96-dpi
+// guess (previously reported as a 31" monitor).
+/ {
+    s7fe_panel: panel {
+        compatible = "samsung,ts124qdm-ft8203";
+        width-mm = <167>;
+        height-mm = <267>;
+    };
+};
+
+&framebuffer0 {
+    panel = <&s7fe_panel>;
+};

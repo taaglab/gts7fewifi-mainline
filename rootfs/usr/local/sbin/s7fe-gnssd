@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""s7fe-gnssd - GPS for the Samsung Galaxy Tab S7 FE (SM7325) on Debian.
+
+Serves standard NMEA 0183 on a unix socket (default /run/s7fe-gnss/nmea.sock) that GeoClue reads
+([network-nmea] nmea-socket=...). The GPS receiver lives inside the modem, so while at least one
+reader is connected the daemon:
+  1. starts s7fe-gnss-modem.service (modem + rmtfs + tqftpserv + pd-mapper) if it is not running,
+  2. talks QMI LOC to the modem directly (no Android userspace): replays the stock Samsung/Qualcomm
+     start-up messages, injects assistance the way Android would - UTC time (LOC 0x38), fresh XTRA
+     orbit predictions (LOC 0xA7, cached), an approximate position (LOC 0x39: last fix and/or a
+     Wi-Fi network-location lookup) - and starts 1 Hz tracking,
+  3. forwards every NMEA sentence to all readers.
+When the last reader disconnects, tracking stops; after MODEM_IDLE_SECONDS the modem is powered off.
+Settings: /etc/s7fe-gnss.conf. Coordinates are never written to the journal.
+"""
+import grp, json, math, os, queue, selectors, socket, struct, subprocess, sys, threading, time, urllib.request
+
+CONF_FILE = '/etc/s7fe-gnss.conf'
+DEFAULTS = {
+    'SOCKET': '/run/s7fe-gnss/nmea.sock',
+    'SOCKET_GROUP': 'geoclue',
+    'TCP_PORT': '0',                       # e.g. 10110 to also serve NMEA on 127.0.0.1 (for gpsd)
+    'NETWORK_LOCATION': 'yes',             # Wi-Fi lookup via beaconDB for a starting position
+    'NETWORK_LOCATION_URL': 'https://api.beacondb.net/v1/geolocate',
+    'XTRA': 'yes',
+    'XTRA_URLS': 'https://path1.xtracloud.net/xtra3grcej.bin https://path2.xtracloud.net/xtra3grcej.bin https://path3.xtracloud.net/xtra3grcej.bin',
+    'XTRA_REFRESH_HOURS': '6',
+    'STOP_DELAY_SECONDS': '10',            # keep tracking this long after the last reader leaves
+    'MODEM_IDLE_SECONDS': '300',           # power the modem off after this long without readers
+    'MODEM_UNIT': 's7fe-gnss-modem.service',
+    'INIT_JSON': '/usr/local/lib/s7fe-gnss/stock_init.json',
+    'STATE_DIR': '/var/lib/s7fe-gnss',
+}
+LOC, SEC = 0x10, 0xE8
+UA = 's7fe-gnss/1 (Debian on Galaxy Tab S7 FE)'
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def load_conf():
+    c = dict(DEFAULTS)
+    try:
+        for line in open(CONF_FILE):
+            line = line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                k, v = line.split('=', 1)
+                c[k.strip()] = v.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    return c
+
+
+C = load_conf()
+yes = lambda k: C.get(k, '').lower() in ('1', 'yes', 'true', 'on')
+STATE = C['STATE_DIR']
+
+
+def run(cmd, timeout=30):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return subprocess.CompletedProcess(cmd, 1, '', str(e))
+
+
+# ---------------------------------------------------------------- assistance data (network side)
+def xtra_path():
+    return os.path.join(STATE, 'xtra3grcej.bin')
+
+
+def xtra_get(force=False):
+    """return cached XTRA bytes, refreshing the cache when it is older than XTRA_REFRESH_HOURS"""
+    if not yes('XTRA'):
+        return None
+    p = xtra_path()
+    age = time.time() - os.path.getmtime(p) if os.path.exists(p) else 1e12
+    if force or age > float(C['XTRA_REFRESH_HOURS']) * 3600:
+        for u in C['XTRA_URLS'].split():
+            try:
+                d = urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': UA}), timeout=20).read()
+                if len(d) > 10000:
+                    with open(p + '.tmp', 'wb') as f:
+                        f.write(d)
+                    os.replace(p + '.tmp', p)
+                    log(f"XTRA orbit data downloaded ({len(d)} bytes)")
+                    age = 0
+                    break
+            except Exception as e:
+                log(f"XTRA download from {u.split('/')[2]} failed: {e}")
+    if os.path.exists(p) and age < 7 * 86400:
+        return open(p, 'rb').read()
+    return None
+
+
+def ntp_synced():
+    r = run(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value'], 5)
+    return r.stdout.strip() == 'yes'
+
+
+def network_position():
+    """approximate position from nearby Wi-Fi access points (beaconDB); None if unavailable"""
+    if not yes('NETWORK_LOCATION'):
+        return None
+    aps = []
+    r = run(['nmcli', '-t', '-f', 'BSSID,SIGNAL', 'device', 'wifi', 'list', '--rescan', 'auto'], 25)
+    for line in r.stdout.splitlines():
+        parts = line.replace('\\:', '-').split(':')
+        if len(parts) >= 2 and parts[1].isdigit():
+            aps.append({'macAddress': parts[0].replace('-', ':').lower(), 'signalStrength': int(parts[1]) // 2 - 100})
+    try:
+        body = json.dumps({'considerIp': True, 'wifiAccessPoints': aps[:30]}).encode()
+        req = urllib.request.Request(C['NETWORK_LOCATION_URL'], data=body, headers={'Content-Type': 'application/json', 'User-Agent': UA})
+        j = json.load(urllib.request.urlopen(req, timeout=10))
+        return j['location']['lat'], j['location']['lng'], max(500.0, float(j.get('accuracy', 50000))), f"network location ({len(aps)} Wi-Fi APs)"
+    except Exception as e:
+        log(f"network location unavailable: {e}")
+        return None
+
+
+def last_fix():
+    try:
+        j = json.load(open(os.path.join(STATE, 'last-fix.json')))
+        age = max(0.0, time.time() - j['time'])
+        unc = min(300000.0, j['acc'] + age * 30.0)          # assume it may have moved at up to ~110 km/h
+        return j['lat'], j['lon'], max(500.0, unc), f"last fix ({age/3600:.1f} h old)"
+    except Exception:
+        return None
+
+
+def save_fix(la, lo, acc):
+    p = os.path.join(STATE, 'last-fix.json')
+    try:
+        fd = os.open(p + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump({'lat': la, 'lon': lo, 'acc': acc, 'time': time.time()}, f)
+        os.replace(p + '.tmp', p)
+    except Exception as e:
+        log(f"could not save last fix: {e}")
+
+
+# ---------------------------------------------------------------- QMI over QRTR
+def qrtr_lookup(svc):
+    s = socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM)
+    s.settimeout(2)
+    try:
+        s.sendto(struct.pack('<5I', 10, svc, 0, 0, 0), (s.getsockname()[0], 0xfffffffe))
+        while True:
+            try:
+                d = s.recv(64)
+            except socket.timeout:
+                return None
+            c, sv, _i, n, p = struct.unpack('<5I', d[:20])
+            if c != 4:
+                continue
+            if not (sv or n or p):
+                return None
+            if sv == svc:
+                return n, p
+    finally:
+        s.close()
+
+
+class Restart(Exception):
+    pass
+
+
+class Session(threading.Thread):
+    """one tracking session: modem up -> assistance -> 1 Hz tracking -> NMEA to the hub"""
+
+    def __init__(self, hub):
+        super().__init__(daemon=True)
+        self.hub = hub
+        self.stop_req = threading.Event()
+        self.txn = 1
+        self.inbox = []
+        self.sock = None
+        self.loc = self.sec = None
+
+    # --- low level
+    def send(self, mid, tlvs, addr=None):
+        body = b''.join(struct.pack('<BH', t, len(v)) + v for t, v in tlvs)
+        self.send_raw(addr or self.loc, mid, body)
+
+    def send_raw(self, addr, mid, body):
+        self.sock.sendto(struct.pack('<BHHH', 0, self.txn & 0xffff, mid, len(body)) + body, addr)
+        self.txn += 1
+
+    def recv1(self):
+        try:
+            d, a = self.sock.recvfrom(65536)
+        except socket.timeout:
+            return None
+        if len(d) < 7:
+            return None
+        typ, _tx, mid, ln = struct.unpack('<BHHH', d[:7])
+        t, i = {}, 7
+        while i + 3 <= min(len(d), 7 + ln):
+            k, l = struct.unpack('<BH', d[i:i + 3])
+            t[k] = d[i + 3:i + 3 + l]
+            i += 3 + l
+        return typ, mid, t
+
+    def wait(self, mid, secs=3.0, want_ind=True):
+        rsp = ind = None
+        end = time.time() + secs
+        while time.time() < end and (rsp is None or (want_ind and ind is None)):
+            p = self.recv1()
+            if not p:
+                continue
+            typ, m, t = p
+            if m == mid and typ == 2 and rsp is None:
+                rsp = t
+            elif m == mid and typ == 4 and ind is None:
+                ind = t
+            else:
+                self.inbox.append(p)
+        res = 'none'
+        if rsp is not None:
+            v = rsp.get(2, b'')
+            res = 'ok' if len(v) < 4 or struct.unpack('<H', v[:2])[0] == 0 else f"error 0x{struct.unpack('<H', v[2:4])[0]:x}"
+        st = struct.unpack('<I', ind[1][:4])[0] if ind is not None and len(ind.get(1, b'')) >= 4 else None
+        return res, st
+
+    # --- assistance
+    def inject_time(self):
+        if not ntp_synced():
+            log("clock not NTP-synchronised; not injecting time")
+            return
+        self.send(0x38, [(0x01, struct.pack('<Q', int(time.time() * 1000))), (0x02, struct.pack('<I', 250))])
+        r, i = self.wait(0x38)
+        log(f"time injected: {r}/{i}")
+
+    def inject_xtra(self, data):
+        if not data:
+            return
+        parts = [data[k:k + 1024] for k in range(0, len(data), 1024)]
+        ok = 0
+        for n, part in enumerate(parts, 1):
+            tl = [(0x01, struct.pack('<I', len(data))), (0x02, struct.pack('<H', len(parts))), (0x03, struct.pack('<H', n)),
+                  (0x04, struct.pack('<H', len(part)) + part)]
+            if n == 1:
+                tl.append((0x10, struct.pack('<I', 0)))
+            self.send(0xA7, tl)
+            r, i = self.wait(0xA7, 3)
+            if r == 'ok' and i in (0, None):
+                ok += 1
+            elif self.stop_req.is_set():
+                return
+        log(f"XTRA orbit data injected: {ok}/{len(parts)} parts accepted")
+
+    def inject_position(self, pos):
+        if not pos:
+            return
+        la, lo, acc, src = pos
+        self.send(0x39, [(0x10, struct.pack('<d', la)), (0x11, struct.pack('<d', lo)), (0x12, struct.pack('<f', acc)),
+                         (0x13, struct.pack('<B', 68)), (0x1B, struct.pack('<Q', int(time.time() * 1000)))])
+        r, i = self.wait(0x39)
+        log(f"approximate position injected from {src}, +/-{acc/1000:.1f} km: {r}/{i}")
+
+    def best_position(self):
+        cands = [p for p in (last_fix(), self.net_pos) if p]
+        return min(cands, key=lambda p: p[2]) if cands else None
+
+    # --- main
+    def run(self):
+        self.hub.set_state('starting')
+        try:
+            self._run()
+        except Restart as e:
+            log(f"session restarting: {e}")
+        except Exception as e:
+            log(f"session error: {type(e).__name__}: {e}")
+        finally:
+            if self.sock:
+                try:
+                    if self.loc:
+                        self.send(0x23, [(0x01, b'\x01')])
+                except OSError:
+                    pass
+                self.sock.close()
+            self.hub.set_state('idle')
+
+    def _run(self):
+        if not self.hub.modem_active():
+            log("starting the modem")
+            run(['systemctl', 'start', '--no-block', C['MODEM_UNIT']], 10)
+        # network-side assistance while the modem boots
+        self.net_pos = network_position()
+        xtra = xtra_get()
+        t0 = time.time()
+        while not self.stop_req.is_set():
+            self.loc = qrtr_lookup(LOC)
+            if self.loc:
+                break
+            if time.time() - t0 > 120:
+                raise Restart("modem location service did not appear within 120 s")
+            time.sleep(2)
+        if self.stop_req.is_set():
+            return
+        self.sec = qrtr_lookup(SEC)
+        log(f"modem location service up after {time.time() - t0:.0f} s")
+        self.sock = socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM)
+        self.sock.settimeout(0.3)
+        # stock start-up (Samsung SECGPS RF/XTRA settings + Qualcomm LOC configuration)
+        try:
+            init = json.load(open(C['INIT_JSON']))
+        except Exception as e:
+            log(f"no stock start-up list ({e}); continuing")
+            init = []
+        for svc, mid, hx in init:
+            if svc == LOC and mid in (0x21, 0x3A, 0x3E, 0x42):
+                continue
+            addr = self.loc if svc == LOC else self.sec
+            if addr:
+                self.send_raw(addr, mid, bytes.fromhex(hx))
+                self.wait(mid, 1.5, want_ind=False)
+        self.send(0x21, [(0x01, struct.pack('<Q', 0x3FFFFFFF)), (0x10, b'S7FE'), (0x11, struct.pack('<I', 1))])
+        self.wait(0x21, 2, False)
+        self.send(0x3A, [(0x01, struct.pack('<I', 1))])                  # engine lock: none
+        self.wait(0x3A, 2, False)
+        self.send(0x3E, [(0x01, struct.pack('<I', 0x1F))])               # NMEA: GGA RMC GSV GSA VTG
+        self.wait(0x3E, 2, False)
+        self.inject_time()
+        self.inject_xtra(xtra)
+        self.inject_position(self.best_position())
+        self.send(0x22, [(0x01, b'\x01'), (0x10, struct.pack('<I', 1)), (0x11, struct.pack('<I', 3)), (0x13, struct.pack('<I', 1000)),
+                         (0x15, struct.pack('<I', 2)), (0x16, struct.pack('<I', 1000))])
+        r, _ = self.wait(0x22, 2, False)
+        log(f"tracking started ({r})")
+        self.hub.set_state('tracking')
+        last_ind = time.time()
+        first_fix = None
+        session_t0 = time.time()
+        last_saved = 0
+        while not self.stop_req.is_set():
+            p = self.inbox.pop(0) if self.inbox else self.recv1()
+            now = time.time()
+            if p is None:
+                if now - last_ind > 30:
+                    raise Restart("no data from the modem for 30 s")
+                continue
+            typ, m, t = p
+            if typ != 4:
+                continue
+            last_ind = now
+            if m == 0x26 and 1 in t:
+                line = t[1].split(b'\0')[0].decode('ascii', 'replace').strip()
+                if line.startswith('$'):
+                    self.hub.publish(line)
+            elif m == 0x2B and 1 in t:
+                self.hub.status['engine'] = {1: 'on', 2: 'off'}.get(struct.unpack('<I', t[1][:4])[0], '?')
+            elif m == 0x25 and 0x10 in t:
+                d = t[0x10]
+                n = d[0] if d else 0
+                tracked = 0
+                for k in range(n):
+                    e = d[1 + k * 28:1 + (k + 1) * 28]
+                    if len(e) == 28 and struct.unpack('<IIHBIBfff', e)[4] == 3:
+                        tracked += 1
+                self.hub.status['satellites_tracked'] = tracked
+                self.hub.status['satellites_reported'] = n
+            elif m == 0x24 and 1 in t and 0x10 in t and 0x11 in t:
+                if struct.unpack('<I', t[1][:4])[0] == 0:
+                    la = struct.unpack('<d', t[0x10][:8])[0]
+                    lo = struct.unpack('<d', t[0x11][:8])[0]
+                    acc = struct.unpack('<f', t[0x12][:4])[0] if 0x12 in t else 50.0
+                    self.hub.status['last_fix_time'] = now
+                    self.hub.status['last_fix_accuracy_m'] = round(acc, 1)
+                    if first_fix is None:
+                        first_fix = now - session_t0
+                        log(f"first fix after {first_fix:.0f} s of tracking (+/-{acc:.0f} m)")
+                    if now - last_saved > 60:
+                        save_fix(la, lo, acc)
+                        last_saved = now
+            elif m == 0x28:
+                self.inject_time()
+            elif m == 0x29:
+                self.inject_xtra(xtra_get(force=True) or xtra)
+            elif m == 0x2A:
+                self.inject_position(self.best_position())
+
+
+class Hub:
+    """NMEA readers (GeoClue, gpsd, s7fe-gps-where) and the session/modem lifecycle"""
+
+    def __init__(self):
+        self.sel = selectors.DefaultSelector()
+        self.clients = {}
+        self.lines = queue.Queue(maxsize=2000)
+        self.session = None
+        self.last_reader_time = time.time()
+        self.last_session_end = 0.0
+        self.status = {'state': 'idle'}
+        self.lock = threading.Lock()
+
+    def set_state(self, s):
+        self.status['state'] = s
+        if s == 'idle':
+            self.last_session_end = time.time()
+
+    def publish(self, line):
+        try:
+            self.lines.put_nowait(line)
+        except queue.Full:
+            pass
+
+    def modem_active(self):
+        return run(['systemctl', 'is-active', '-q', C['MODEM_UNIT']], 5).returncode == 0
+
+    def listen(self):
+        path = C['SOCKET']
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        u.bind(path)
+        try:
+            gid = grp.getgrnam(C['SOCKET_GROUP']).gr_gid
+            os.chown(path, 0, gid)
+            os.chmod(path, 0o660)
+        except KeyError:
+            os.chmod(path, 0o666)
+            log(f"group {C['SOCKET_GROUP']} not found; socket is readable by all local users")
+        u.listen(8)
+        u.setblocking(False)
+        self.sel.register(u, selectors.EVENT_READ, 'listen')
+        log(f"serving NMEA on {path}")
+        port = int(C['TCP_PORT'] or 0)
+        if port:
+            t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            t.bind(('127.0.0.1', port))
+            t.listen(8)
+            t.setblocking(False)
+            self.sel.register(t, selectors.EVENT_READ, 'listen')
+            log(f"serving NMEA on 127.0.0.1:{port}")
+
+    def drop(self, c):
+        try:
+            self.sel.unregister(c)
+        except Exception:
+            pass
+        c.close()
+        self.clients.pop(c, None)
+        log(f"reader disconnected ({len(self.clients)} left)")
+        if not self.clients:
+            self.last_reader_time = time.time()
+
+    def write_status(self):
+        st = dict(self.status, readers=len(self.clients), updated=time.time())
+        try:
+            fd = os.open('/run/s7fe-gnss/status.json.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(st, f)
+            os.replace('/run/s7fe-gnss/status.json.tmp', '/run/s7fe-gnss/status.json')
+        except Exception:
+            pass
+
+    def loop(self):
+        self.listen()
+        last_status = 0.0
+        modem_up_checked = 0.0
+        while True:
+            for key, _ev in self.sel.select(timeout=0.2):
+                if key.data == 'listen':
+                    try:
+                        c, _a = key.fileobj.accept()
+                    except OSError:
+                        continue
+                    c.setblocking(False)
+                    self.sel.register(c, selectors.EVENT_READ, 'client')
+                    self.clients[c] = 0
+                    log(f"reader connected ({len(self.clients)} total)")
+                else:
+                    try:
+                        d = key.fileobj.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        d = b''
+                    if not d:
+                        self.drop(key.fileobj)
+            # forward NMEA
+            while True:
+                try:
+                    line = self.lines.get_nowait()
+                except queue.Empty:
+                    break
+                data = (line + '\r\n').encode()
+                for c in list(self.clients):
+                    try:
+                        c.send(data)
+                    except BlockingIOError:
+                        self.clients[c] += 1          # slow reader: drop this sentence for it
+                    except OSError:
+                        self.drop(c)
+            now = time.time()
+            alive = self.session is not None and self.session.is_alive()
+            # start / stop tracking
+            if self.clients and not alive and now - self.last_session_end > 3:
+                self.session = Session(self)
+                self.session.start()
+            elif not self.clients and alive and not self.session.stop_req.is_set() and now - self.last_reader_time > float(C['STOP_DELAY_SECONDS']):
+                log("no readers left; stopping tracking")
+                self.session.stop_req.set()
+            # power the modem off when idle
+            if not self.clients and not alive and now - max(self.last_reader_time, self.last_session_end) > float(C['MODEM_IDLE_SECONDS']) \
+                    and now - modem_up_checked > 30:
+                modem_up_checked = now
+                if self.modem_active():
+                    log("idle; powering the modem off")
+                    run(['systemctl', 'stop', '--no-block', C['MODEM_UNIT']], 10)
+            if now - last_status > 2:
+                last_status = now
+                self.write_status()
+
+
+def main():
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    os.chmod(STATE, 0o700)
+    os.makedirs('/run/s7fe-gnss', exist_ok=True)
+    Hub().loop()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,332 @@
+Subject: [PATCH 02/14] Input: add read-only Wacom W9021 digitizer driver (S Pen)
+
+Packet handling ported from Samsung's GPL 5.4 wacom driver. Never writes to the controller.
+
+---
+diff --git a/drivers/input/touchscreen/gts7fe_w9021.c b/drivers/input/touchscreen/gts7fe_w9021.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/input/touchscreen/gts7fe_w9021.c
+@@ -0,0 +1,293 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Galaxy Tab S7 FE (SM-T733) Wacom W9021 EMR digitizer, read-only.
++ *
++ * Ported from the packet handling in Samsung's 5.4 "wacom,w90xx" driver
++ * (drivers/input/wacom/wacom_i2c.c): the controller answers a plain 32-byte
++ * read with 16 bytes of status followed by a 16-byte query block (header
++ * 0x0F), and raises a level-low interrupt for every 17-byte event packet.
++ * Only coordinate packets (type 1) are reported.
++ *
++ * Deliberately NOT ported: firmware update, boot-loader address, survey/AOP
++ * modes, cover compensation and every other command. This driver never
++ * writes to the controller and holds the flash-enable (FWE) line low, so the
++ * pen firmware cannot be modified.
++ */
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
++
++#define W9021_PACKET_LEN	17	/* COM_COORD_NUM + 1 */
++#define W9021_QUERY_LEN		32	/* COM_QUERY_BUFFER */
++#define W9021_QUERY_POS		16	/* COM_QUERY_POS */
++#define W9021_COORD_PACKET	1
++/* Pen-up after read failures only if no good packet arrives within this time. */
++#define W9021_RELEASE_MS	50
++
++struct w9021 {
++	struct i2c_client *client;
++	struct input_dev *input;
++	struct regulator *avdd;
++	struct gpio_desc *fwe;
++	u16 max_x, max_y, max_pressure;
++	u8 max_tilt_x, max_tilt_y, max_height;
++	bool x_invert, y_invert, xy_switch;
++	bool in_prox;
++	struct mutex lock;		/* input state: IRQ thread vs release work */
++	struct delayed_work release_work;
++};
++
++static int w9021_read(struct w9021 *w, u8 *buf, int len)
++{
++	int ret = i2c_master_recv(w->client, buf, len);
++
++	if (ret == len)
++		return 0;
++	return ret < 0 ? ret : -EIO;
++}
++
++static int w9021_query(struct w9021 *w)
++{
++	struct device *dev = &w->client->dev;
++	u8 data[W9021_QUERY_LEN];
++	u8 *q = data + W9021_QUERY_POS;
++	int i, ret = -ENODEV;
++
++	for (i = 0; i < 3; i++) {
++		ret = w9021_read(w, data, sizeof(data));
++		if (!ret && q[0] == 0x0f)
++			break;
++		ret = ret ?: -ENODEV;
++		msleep(50);
++	}
++	if (ret) {
++		dev_err(dev, "no W9021 query block (%d)\n", ret);
++		return ret;
++	}
++
++	w->max_x = (q[1] << 8) | q[2];
++	w->max_y = (q[3] << 8) | q[4];
++	w->max_pressure = (q[5] << 8) | q[6];
++	w->max_tilt_x = q[11];
++	w->max_tilt_y = q[12];
++	w->max_height = q[13];
++	dev_info(dev, "W9021 fw %02x%02x%02x%02x bl %02x: max %ux%u, pressure %u, tilt %u/%u, height %u\n",
++		 q[9], q[15], q[7], q[8], q[10], w->max_x, w->max_y,
++		 w->max_pressure, w->max_tilt_x, w->max_tilt_y, w->max_height);
++	if (!w->max_x || !w->max_y || !w->max_pressure)
++		return -ENODEV;
++	return 0;
++}
++
++static void w9021_release(struct w9021 *w)
++{
++	struct input_dev *in = w->input;
++
++	if (!w->in_prox)
++		return;
++	input_report_abs(in, ABS_PRESSURE, 0);
++	input_report_key(in, BTN_TOUCH, 0);
++	input_report_key(in, BTN_STYLUS, 0);
++	input_report_abs(in, ABS_DISTANCE, 0);
++	input_report_key(in, BTN_TOOL_PEN, 0);
++	input_report_key(in, BTN_TOOL_RUBBER, 0);
++	input_sync(in);
++	w->in_prox = false;
++}
++
++static void w9021_coord(struct w9021 *w, const u8 *d)
++{
++	struct input_dev *in = w->input;
++	int x = (d[1] << 8) | d[2];
++	int y = (d[3] << 8) | d[4];
++	int tx = (s8)d[8], ty = (s8)d[9];
++	bool rubber;
++
++	if (!(d[0] & 0x80)) {		/* not ready: pen left hover range */
++		w9021_release(w);
++		return;
++	}
++	if (x > w->max_x || y > w->max_y)
++		return;
++
++	if (w->x_invert) {
++		x = w->max_x - x;
++		tx = -tx;
++	}
++	if (w->y_invert) {
++		y = w->max_y - y;
++		ty = -ty;
++	}
++	if (w->xy_switch) {
++		swap(x, y);
++		swap(tx, ty);
++	}
++
++	rubber = d[0] & 0x40;
++	if (w->in_prox && rubber != !!test_bit(BTN_TOOL_RUBBER, in->key))
++		w9021_release(w);	/* tool changed: end the previous tool */
++
++	input_report_key(in, rubber ? BTN_TOOL_RUBBER : BTN_TOOL_PEN, 1);
++	input_report_abs(in, ABS_X, x);
++	input_report_abs(in, ABS_Y, y);
++	input_report_abs(in, ABS_PRESSURE, ((d[5] & 0x0f) << 8) | d[6]);
++	input_report_abs(in, ABS_DISTANCE, d[7]);
++	input_report_abs(in, ABS_TILT_X, tx);
++	input_report_abs(in, ABS_TILT_Y, ty);
++	input_report_key(in, BTN_TOUCH, d[0] & 0x10);
++	input_report_key(in, BTN_STYLUS, d[0] & 0x20);
++	input_sync(in);
++	w->in_prox = true;
++}
++
++static void w9021_release_work(struct work_struct *work)
++{
++	struct w9021 *w = container_of(to_delayed_work(work), struct w9021, release_work);
++
++	guard(mutex)(&w->lock);
++	w9021_release(w);
++}
++
++static irqreturn_t w9021_irq(int irq, void *data)
++{
++	struct w9021 *w = data;
++	u8 buf[W9021_PACKET_LEN];
++	int ret;
++
++	/*
++	 * On this board the QUP GPI DMA occasionally fails to queue a transfer
++	 * ("prep_slave_sg failed", -EIO) while the pen streams. Retry once; if
++	 * that fails too, do not report pen-up at once (that made the pointer
++	 * jump): only if no good packet follows within W9021_RELEASE_MS.
++	 */
++	ret = w9021_read(w, buf, sizeof(buf));
++	if (ret)
++		ret = w9021_read(w, buf, sizeof(buf));
++	if (ret) {
++		dev_dbg_ratelimited(&w->client->dev, "event read failed %d\n", ret);
++		mod_delayed_work(system_wq, &w->release_work,
++				 msecs_to_jiffies(W9021_RELEASE_MS));
++		return IRQ_HANDLED;
++	}
++	cancel_delayed_work(&w->release_work);
++	guard(mutex)(&w->lock);
++	if ((buf[0] & 0x0f) == W9021_COORD_PACKET)
++		w9021_coord(w, buf);
++	else
++		dev_dbg(&w->client->dev, "ignored packet type %u\n", buf[0] & 0x0f);
++	return IRQ_HANDLED;
++}
++
++static void w9021_cancel_release(void *data)
++{
++	struct w9021 *w = data;
++
++	cancel_delayed_work_sync(&w->release_work);
++}
++
++static void w9021_power_off(void *data)
++{
++	regulator_disable(data);
++}
++
++static int w9021_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct input_dev *in;
++	struct w9021 *w;
++	u32 res;
++	int ret;
++
++	w = devm_kzalloc(dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->client = client;
++	mutex_init(&w->lock);
++	INIT_DELAYED_WORK(&w->release_work, w9021_release_work);
++	w->x_invert = of_property_read_bool(dev->of_node, "samsung,x-invert");
++	w->y_invert = of_property_read_bool(dev->of_node, "samsung,y-invert");
++	w->xy_switch = of_property_read_bool(dev->of_node, "samsung,xy-switch");
++
++	/* Normal (non-flash) mode, as Samsung's probe enforces. Never driven high. */
++	w->fwe = devm_gpiod_get(dev, "flash-enable", GPIOD_OUT_LOW);
++	if (IS_ERR(w->fwe))
++		return dev_err_probe(dev, PTR_ERR(w->fwe), "flash-enable gpio\n");
++
++	w->avdd = devm_regulator_get(dev, "avdd");
++	if (IS_ERR(w->avdd))
++		return dev_err_probe(dev, PTR_ERR(w->avdd), "avdd\n");
++	dev_info(dev, "enabling AVDD (L13)\n");
++	ret = regulator_enable(w->avdd);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, w9021_power_off, w->avdd);
++	if (ret)
++		return ret;
++	msleep(200);			/* Samsung: power-on settle */
++	dev_info(dev, "AVDD on; reading query block\n");
++
++	ret = w9021_query(w);
++	if (ret)
++		return ret;
++
++	in = devm_input_allocate_device(dev);
++	if (!in)
++		return -ENOMEM;
++	w->input = in;
++	in->name = "Wacom W9021 S Pen";
++	in->id.bustype = BUS_I2C;
++	in->id.vendor = 0x056a;		/* Wacom */
++	__set_bit(INPUT_PROP_DIRECT, in->propbit);
++	input_set_capability(in, EV_KEY, BTN_TOOL_PEN);
++	input_set_capability(in, EV_KEY, BTN_TOOL_RUBBER);
++	input_set_capability(in, EV_KEY, BTN_TOUCH);
++	input_set_capability(in, EV_KEY, BTN_STYLUS);
++	input_set_abs_params(in, ABS_X, 0, w->xy_switch ? w->max_y : w->max_x, 4, 0);
++	input_set_abs_params(in, ABS_Y, 0, w->xy_switch ? w->max_x : w->max_y, 4, 0);
++	input_set_abs_params(in, ABS_PRESSURE, 0, w->max_pressure, 0, 0);
++	input_set_abs_params(in, ABS_DISTANCE, 0, w->max_height, 0, 0);
++	input_set_abs_params(in, ABS_TILT_X, -w->max_tilt_x, w->max_tilt_x, 0, 0);
++	input_set_abs_params(in, ABS_TILT_Y, -w->max_tilt_y, w->max_tilt_y, 0, 0);
++	/* libinput ignores tablets without a resolution (units per mm). */
++	if (!of_property_read_u32(dev->of_node, "samsung,units-per-mm", &res)) {
++		input_abs_set_res(in, ABS_X, res);
++		input_abs_set_res(in, ABS_Y, res);
++	}
++	ret = input_register_device(in);
++	if (ret)
++		return ret;
++	/* devm unwinds in reverse: IRQ freed first, then pending release cancelled. */
++	ret = devm_add_action_or_reset(dev, w9021_cancel_release, w);
++	if (ret)
++		return ret;
++
++	ret = devm_request_threaded_irq(dev, client->irq, NULL, w9021_irq,
++					IRQF_ONESHOT, "gts7fe-w9021", w);
++	if (!ret)
++		dev_info(dev, "S Pen input registered\n");
++	return ret;
++}
++
++static const struct of_device_id w9021_of_match[] = {
++	{ .compatible = "samsung,gts7fe-w9021" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, w9021_of_match);
++
++static struct i2c_driver w9021_driver = {
++	.driver = {
++		.name = "gts7fe-w9021",
++		.of_match_table = w9021_of_match,
++	},
++	.probe = w9021_probe,
++};
++module_i2c_driver(w9021_driver);
++
++MODULE_DESCRIPTION("SM-T733 Wacom W9021 S Pen digitizer (read-only)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -598,6 +598,14 @@
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called wacom_w8001.
+ 
++config TOUCHSCREEN_GTS7FE_W9021
++	tristate "Samsung Galaxy Tab S7 FE W9021 S Pen digitizer (read-only)"
++	depends on I2C && OF
++	help
++	  Read-only driver for the Wacom W9021 EMR digitizer in the
++	  Samsung Galaxy Tab S7 FE (SM-T733). It never writes to the
++	  controller and keeps its flash-enable line low.
++
+ config TOUCHSCREEN_WACOM_I2C
+ 	tristate "Wacom Tablet support (I2C)"
+ 	depends on I2C
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -100,6 +100,7 @@
+ obj-$(CONFIG_TOUCHSCREEN_TSC2007)	+= tsc2007.o
+ obj-$(CONFIG_TOUCHSCREEN_WACOM_W8001)	+= wacom_w8001.o
+ obj-$(CONFIG_TOUCHSCREEN_WACOM_I2C)	+= wacom_i2c.o
++obj-$(CONFIG_TOUCHSCREEN_GTS7FE_W9021)	+= gts7fe_w9021.o
+ obj-$(CONFIG_TOUCHSCREEN_WACOM_W9000)	+= wacom_w9000.o
+ obj-$(CONFIG_TOUCHSCREEN_WDT87XX_I2C)	+= wdt87xx_i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_WM831X)	+= wm831x-ts.o

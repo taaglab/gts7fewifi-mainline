@@ -1,0 +1,7 @@
+# Samsung Galaxy Tab S7 FE Wi-Fi (SM-T733), native downstream w90xx pen.
+# Live firmware 4502406D: ABS_X 0..16622 and ABS_Y 0..26596 over
+# the reported 166 x 266 mm panel; both axes are approximately 100 units/mm.
+# The Android driver omits axis resolution. Set only resolution; preserve ranges.
+evdev:name:sec_e-pen:phys:sec_e-pen:ev:*
+ EVDEV_ABS_00=::100
+ EVDEV_ABS_01=::100

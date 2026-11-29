@@ -1,0 +1,77 @@
+# Load with: dconf load / < tablet-desktop.dconf
+
+[org/gnome/shell]
+enabled-extensions=['s7fe-tablet-keyboard@local', 'dash-to-panel@jderose9.github.com', 'appindicatorsupport@rgcjonas.gmail.com', 'desktop-at-login@s7fe.local', 's7fe-power-meter@s7fe.local', 'gjsosk@vishram1123.com', 's7fe-battery-status@local', 's7fe-brightness@local']
+
+[org/gnome/shell/extensions/dash-to-panel]
+animate-appicon-hover-animation-extent={'RIPPLE': 4, 'PLANK': 4, 'SIMPLE': 1}
+dot-position='BOTTOM'
+extension-version=74
+hotkeys-overlay-combo='TEMPORARILY'
+panel-anchors='{"unknown-unknown":"MIDDLE"}'
+panel-element-positions='{}'
+panel-lengths='{}'
+panel-positions='{}'
+panel-sizes='{"unknown-unknown":41}'
+prefs-opened=false
+trans-use-custom-opacity=true
+window-preview-title-position='TOP'
+
+[org/gnome/shell/extensions/gjsosk]
+background-a=0.80000000000000004
+background-a-dark=0.80000000000000004
+background-b=0.0
+background-b-dark=0.0
+background-g=0.0
+background-g-dark=0.0
+background-r=0.0
+background-r-dark=0.0
+border-spacing-px=3
+custom-layout='["[[{\\"key\\": \\"ESC\\", \\"width\\": 1.5}, {\\"key\\": \\"FK01\\", \\"width\\": 1.125}, {\\"key\\": \\"FK02\\", \\"width\\": 1.125}, {\\"key\\": \\"FK03\\", \\"width\\": 1.125}, {\\"key\\": \\"FK04\\", \\"width\\": 1.125}, {\\"key\\": \\"FK05\\", \\"width\\": 1.125}, {\\"key\\": \\"FK06\\", \\"width\\": 1.125}, {\\"key\\": \\"FK07\\", \\"width\\": 1.125}, {\\"key\\": \\"FK08\\", \\"width\\": 1.125}, {\\"key\\": \\"FK09\\", \\"width\\": 1.125}, {\\"key\\": \\"FK10\\", \\"width\\": 1.125}, {\\"key\\": \\"FK11\\", \\"width\\": 1.125}, {\\"key\\": \\"FK12\\", \\"width\\": 1.125}], [{\\"key\\": \\"TLDE\\"}, {\\"key\\": \\"AE01\\"}, {\\"key\\": \\"AE02\\"}, {\\"key\\": \\"AE03\\"}, {\\"key\\": \\"AE04\\"}, {\\"key\\": \\"AE05\\"}, {\\"key\\": \\"AE06\\"}, {\\"key\\": \\"AE07\\"}, {\\"key\\": \\"AE08\\"}, {\\"key\\": \\"AE09\\"}, {\\"key\\": \\"AE10\\"}, {\\"key\\": \\"AE11\\"}, {\\"key\\": \\"AE12\\"}, {\\"key\\": \\"BKSP\\", \\"width\\": 2}], [{\\"key\\": \\"TAB\\", \\"width\\": 1.5}, {\\"key\\": \\"AD01\\"}, {\\"key\\": \\"AD02\\"}, {\\"key\\": \\"AD03\\"}, {\\"key\\": \\"AD04\\"}, {\\"key\\": \\"AD05\\"}, {\\"key\\": \\"AD06\\"}, {\\"key\\": \\"AD07\\"}, {\\"key\\": \\"AD08\\"}, {\\"key\\": \\"AD09\\"}, {\\"key\\": \\"AD10\\"}, {\\"key\\": \\"AD11\\"}, {\\"key\\": \\"AD12\\"}, {\\"key\\": \\"BKSL\\", \\"width\\": 1.5}], [{\\"key\\": \\"CAPS\\", \\"width\\": 1.75}, {\\"key\\": \\"AC01\\"}, {\\"key\\": \\"AC02\\"}, {\\"key\\": \\"AC03\\"}, {\\"key\\": \\"AC04\\"}, {\\"key\\": \\"AC05\\"}, {\\"key\\": \\"AC06\\"}, {\\"key\\": \\"AC07\\"}, {\\"key\\": \\"AC08\\"}, {\\"key\\": \\"AC09\\"}, {\\"key\\": \\"AC10\\"}, {\\"key\\": \\"AC11\\"}, {\\"key\\": \\"RTRN\\", \\"width\\": 2.25}], [{\\"key\\": \\"LFSH\\", \\"width\\": 2.25}, {\\"key\\": \\"AB01\\"}, {\\"key\\": \\"AB02\\"}, {\\"key\\": \\"AB03\\"}, {\\"key\\": \\"AB04\\"}, {\\"key\\": \\"AB05\\"}, {\\"key\\": \\"AB06\\"}, {\\"key\\": \\"AB07\\"}, {\\"key\\": \\"AB08\\"}, {\\"key\\": \\"AB09\\"}, {\\"key\\": \\"AB10\\"}, {\\"key\\": \\"RTSH\\", \\"width\\": 2.75}], [{\\"key\\": \\"LCTL\\", \\"width\\": 1.5}, {\\"key\\": \\"LWIN\\", \\"width\\": 1.5}, {\\"key\\": \\"LALT\\", \\"width\\": 1.5}, {\\"key\\": \\"SPCE\\", \\"width\\": 7}, {\\"key\\": \\"RALT\\", \\"width\\": 1.5}, {\\"key\\": \\"RCTL\\", \\"width\\": 2}], {\\"split\\": false, \\"settings\\": true, \\"close\\": true}]"]'
+default-monitor='1:DSI-1'
+default-snap=8
+disable-edge-swipe=false
+enable-drag=true
+enable-key-repeat=true
+enable-tap-gesture=2
+font-bold=false
+font-size-px=20
+indicator-enabled=true
+key-repeat-rate=100
+landscape-height-percent=30
+landscape-width-percent=45
+layout-landscape=10
+layout-portrait=10
+outer-spacing-px=3
+play-sound=true
+portrait-height-percent=25
+portrait-width-percent=100
+round-key-corners=true
+show-icons=true
+snap-spacing-px=50
+system-accent-col=false
+
+[org/gnome/shell/extensions/gjsosk/indicator]
+keyboard-visible=false
+
+[org/gnome/mutter]
+dynamic-workspaces=false
+edge-tiling=false
+
+[org/gnome/desktop/interface]
+scaling-factor=uint32 1
+text-scaling-factor=1.0
+toolkit-accessibility=false
+
+[org/gnome/desktop/peripherals/touchscreens/0000:0000]
+output=['QCM', '0x0001', '0x00000001']
+
+[org/gnome/desktop/a11y/applications]
+screen-keyboard-enabled=false
+screen-reader-enabled=false
+
+[org/gnome/settings-daemon/plugins/power]
+ambient-enabled=false
+idle-dim=true
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'

@@ -1,0 +1,191 @@
+Subject: [PATCH 09/14] misc: add SM-T733 Bluetooth power control for the userspace loader
+
+Provides /dev/btpower. Private compatibility driver, not suitable for upstream.
+
+---
+diff --git a/drivers/misc/s7fe_btpower.c b/drivers/misc/s7fe_btpower.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/misc/s7fe_btpower.c
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* SM-T733 compatibility for its verified Samsung userspace Bluetooth loader.
++ * Rail order and zero load votes follow Samsung btpower.c and the live 5.4 DT.
++ * The native serdev child must be disabled; this driver never owns the UART.
++ */
++#include <linux/delay.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
++#include <linux/rfkill.h>
++
++struct s7fe_bt {
++	struct device *dev;
++	struct regulator *rails[9];
++	struct gpio_desc *enable, *swctrl;
++	struct miscdevice misc;
++	struct rfkill *rfkill;
++	struct mutex lock;
++	bool on;
++};
++
++/* Samsung order: IO, AON, RFACMN, DIG, RFA0P8, RFA1, RFA2, ASD, IPA. */
++static const char * const supplies[] = {
++	"vddio", "vddaon", "vddrfacmn", "vddbtcxmx", "vddrfa0p8",
++	"vddrfa1p7", "vddrfa1p2", "vddasd", "vddrfa2p2"
++};
++
++/* Caller holds lock. There is no optional clock in this board's stock BT DT. */
++static int s7fe_bt_power(struct s7fe_bt *bt, bool on)
++{
++	int i, ret;
++
++	if (bt->on == on)
++		return 0;
++	if (on) {
++		for (i = 0; i < ARRAY_SIZE(supplies); i++) {
++			ret = regulator_set_load(bt->rails[i], 0);
++			if (ret)
++				goto undo;
++			ret = regulator_enable(bt->rails[i]);
++			if (ret)
++				goto undo;
++		}
++		/* Stock maximum low interval with WLAN off: 50 + 100 ms.
++		 * Do not claim or drive WLAN_EN, which belongs to WLAN.
++		 */
++		gpiod_set_value_cansleep(bt->enable, 0);
++		msleep(150);
++		gpiod_set_value_cansleep(bt->enable, 1);
++		msleep(50);
++		dev_info(bt->dev, "Samsung power on, SW_CTRL=%d\n",
++			 gpiod_get_value_cansleep(bt->swctrl));
++	} else {
++		gpiod_set_value_cansleep(bt->enable, 0);
++		msleep(100);
++		for (i = ARRAY_SIZE(supplies) - 1; i >= 0; i--)
++			regulator_disable(bt->rails[i]);
++		dev_info(bt->dev, "Samsung power off\n");
++	}
++	bt->on = on;
++	return 0;
++undo:
++	while (--i >= 0)
++		regulator_disable(bt->rails[i]);
++	return ret;
++}
++
++static int s7fe_bt_block(void *data, bool blocked)
++{
++	struct s7fe_bt *bt = data;
++	int ret;
++
++	mutex_lock(&bt->lock);
++	ret = s7fe_bt_power(bt, !blocked);
++	mutex_unlock(&bt->lock);
++	return ret;
++}
++static const struct rfkill_ops s7fe_bt_rfkill_ops = { .set_block = s7fe_bt_block };
++
++static long s7fe_bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct s7fe_bt *bt = container_of(file->private_data, struct s7fe_bt, misc);
++	int ret;
++
++	if (cmd != 0xbfad || arg > 1)
++		return -EINVAL;
++	mutex_lock(&bt->lock);
++	if (arg && rfkill_blocked(bt->rfkill))
++		ret = -ERFKILL;
++	else
++		ret = s7fe_bt_power(bt, arg);
++	mutex_unlock(&bt->lock);
++	return ret;
++}
++static const struct file_operations s7fe_bt_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = s7fe_bt_ioctl,
++	.compat_ioctl = s7fe_bt_ioctl,
++	.llseek = noop_llseek,
++};
++
++static int s7fe_bt_probe(struct platform_device *pdev)
++{
++	struct s7fe_bt *bt;
++	int i, ret;
++
++	if (!of_machine_is_compatible("samsung,gts7fewifi"))
++		return -ENODEV;
++	bt = devm_kzalloc(&pdev->dev, sizeof(*bt), GFP_KERNEL);
++	if (!bt)
++		return -ENOMEM;
++	bt->dev = &pdev->dev;
++	mutex_init(&bt->lock);
++	for (i = 0; i < ARRAY_SIZE(supplies); i++) {
++		bt->rails[i] = devm_regulator_get(bt->dev, supplies[i]);
++		if (IS_ERR(bt->rails[i]))
++			return dev_err_probe(bt->dev, PTR_ERR(bt->rails[i]), "rail %s\n", supplies[i]);
++	}
++	bt->enable = devm_gpiod_get(bt->dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(bt->enable))
++		return dev_err_probe(bt->dev, PTR_ERR(bt->enable), "BT_EN\n");
++	bt->swctrl = devm_gpiod_get(bt->dev, "swctrl", GPIOD_IN);
++	if (IS_ERR(bt->swctrl))
++		return dev_err_probe(bt->dev, PTR_ERR(bt->swctrl), "SW_CTRL\n");
++	bt->rfkill = rfkill_alloc("bt_power", bt->dev, RFKILL_TYPE_BLUETOOTH,
++				 &s7fe_bt_rfkill_ops, bt);
++	if (!bt->rfkill)
++		return -ENOMEM;
++	rfkill_init_sw_state(bt->rfkill, true);
++	ret = rfkill_register(bt->rfkill);
++	if (ret)
++		goto free_rfkill;
++	bt->misc = (struct miscdevice) {
++		.minor = MISC_DYNAMIC_MINOR, .name = "btpower",
++		.fops = &s7fe_bt_fops, .parent = bt->dev, .mode = 0600,
++	};
++	ret = misc_register(&bt->misc);
++	if (ret) {
++		rfkill_unregister(bt->rfkill);
++		goto free_rfkill;
++	}
++	platform_set_drvdata(pdev, bt);
++	dev_info(bt->dev, "Samsung loader power compatibility ready\n");
++	return 0;
++free_rfkill:
++	rfkill_destroy(bt->rfkill);
++	return ret;
++}
++static void s7fe_bt_remove(struct platform_device *pdev)
++{
++	struct s7fe_bt *bt = platform_get_drvdata(pdev);
++
++	misc_deregister(&bt->misc);
++	rfkill_unregister(bt->rfkill);
++	s7fe_bt_block(bt, true);
++	rfkill_destroy(bt->rfkill);
++}
++static const struct of_device_id s7fe_bt_match[] = {
++	{ .compatible = "samsung,gts7fewifi-btpower" }, { }
++};
++static struct platform_driver s7fe_bt_driver = {
++	.probe = s7fe_bt_probe, .remove = s7fe_bt_remove,
++	.shutdown = s7fe_bt_remove,
++	.driver = { .name = "s7fe-btpower", .of_match_table = s7fe_bt_match },
++};
++module_platform_driver(s7fe_bt_driver);
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,3 +71,5 @@
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
++# Private SM-T733 loader compatibility candidate.
++obj-y += s7fe_btpower.o

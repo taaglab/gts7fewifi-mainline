@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// protected30: wake sources for suspend (s2idle).
+// RTC: only used for its wake alarm (timed test wakes).
+&pmk8350_rtc {
+    status = "okay";
+};
+
+// Bluetooth UART (uart7): RX is GPIO31; a falling edge there wakes the SoC
+// through the PDC. The power key is already a wake source in the driver.
+&uart7 {
+    /delete-property/ interrupts;
+    interrupts-extended = <&intc GIC_SPI 608 IRQ_TYPE_LEVEL_HIGH>,
+                          <&tlmm 31 IRQ_TYPE_EDGE_FALLING>;
+};
+
+// protected31: requesting the wake interrupt muxes GPIO31 to plain GPIO. A
+// "sleep" pinctrl state makes the GENI driver re-select "default" (UART) on
+// every resume, and parks the pins as GPIOs while the port is suspended.
+&tlmm {
+    s7fe_uart7_sleep: s7fe-uart7-sleep-state {
+        cts-pins { pins = "gpio28"; function = "gpio"; bias-bus-hold; };
+        rts-pins { pins = "gpio29"; function = "gpio"; bias-pull-down; };
+        tx-pins { pins = "gpio30"; function = "gpio"; bias-pull-up; };
+        rx-pins { pins = "gpio31"; function = "gpio"; bias-pull-up; };
+    };
+};
+
+&uart7 {
+    pinctrl-names = "default", "sleep";
+    pinctrl-1 = <&s7fe_uart7_sleep>;
+};

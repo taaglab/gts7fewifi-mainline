@@ -1,0 +1,21 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+case $(uname -r) in 7.*) ;; *) exit 0;; esac
+card=SamsungGalaxyTa
+for i in $(seq 1 100); do
+ [ -e /proc/asound/$card/id ] && break
+ sleep 0.2
+done
+test "$(cat /proc/asound/$card/id)" = "$card"
+ctl(){ amixer -q -c "$card" cset "name=$1" "$2"; }
+ctl 'VA DMIC MUX0' DMIC1
+ctl 'VA DEC0 MUX' VA_DMIC
+ctl 'VA_AIF1_CAP Mixer DEC0' 1
+ctl 'MultiMedia1 Mixer VA_CODEC_DMA_TX_0' 1
+ctl 'VA_DEC0 Volume' 114
+for pair in 'speakers-disabled.conf:60-s7fe-speakers.conf' 'mic.conf:61-s7fe-mic.conf'; do
+ src=/usr/local/share/gts7fe-audio/${pair%:*}
+ dst=/etc/pipewire/pipewire.conf.d/${pair#*:}
+ mountpoint -q "$dst" || mount --bind "$src" "$dst"
+done

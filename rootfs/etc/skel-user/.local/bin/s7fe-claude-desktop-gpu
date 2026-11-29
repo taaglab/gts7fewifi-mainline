@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# GPU settings come from the shared, kernel-conditional /etc/s7fe/app-gpu.env
+# (5.4: KGSL Zink/Turnip; mainline: Debian Mesa on the msm render node).
+. /etc/s7fe/app-gpu.env
+exec env -u LD_PRELOAD -u MESA_LOADER_DRIVER_OVERRIDE -u ZINK_DEBUG \
+ /usr/bin/claude-desktop --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --use-gl=angle --use-angle=gl --disable-gpu-rasterization "$@"

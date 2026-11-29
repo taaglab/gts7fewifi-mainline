@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Programs live on the microSD under /mnt/sdcard/system-apps and are bind-mounted
+# back to their original paths. List: /etc/gts7fe-sdapps.list
+# Usage: gts7fe-sdapps start|stop
+base=/mnt/sdcard/system-apps
+list=/etc/gts7fe-sdapps.list
+rc=0
+case "${1:-}" in
+start)
+  mountpoint -q /mnt/sdcard || { echo "no microSD: programs on the card are unavailable"; exit 1; }
+  [ "$(stat -c %U "$base")" = root ] || { echo "$base is not root-owned; refusing"; exit 1; }
+  while read -r d; do
+    mountpoint -q "$d" && continue
+    # owner must match the empty mount point, so a swapped-in directory is refused
+    if [ -d "$base$d" ] && [ "$(stat -c %u "$base$d")" = "$(stat -c %u "$d")" ]; then
+      mount --bind "$base$d" "$d" || rc=1
+    else
+      echo "skipped $d"; rc=1
+    fi
+  done < "$list";;
+stop)
+  while read -r d; do mountpoint -q "$d" && umount -l "$d"; done < "$list";;
+*) echo "usage: $0 start|stop"; exit 2;;
+esac
+exit $rc

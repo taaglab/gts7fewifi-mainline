@@ -1,0 +1,66 @@
+--- a/board/Kconfig
++++ b/board/Kconfig
+@@ -232,6 +232,10 @@
+ 		help
+ 		  Say Y if you want to include support for Samsung Galaxy Tab S6 Lite (2020)
+ 
++	config SAMSUNG_GTS7FEWIFI
++		bool "Support for Samsung Galaxy Tab S7 FE Wi-Fi"
++		depends on SM7325
++
+ 	config SAMSUNG_HEROLTE
+ 		bool "Support for Samsung Galaxy S7"
+ 		default n
+--- a/board/Makefile
++++ b/board/Makefile
+@@ -52,3 +52,5 @@
+ lib-$(CONFIG_XIAOMI_NEZHA) += xiaomi/board-nezha.o
+ lib-$(CONFIG_XIAOMI_SHENNONG) += xiaomi/board-shennong.o
+ lib-$(CONFIG_ZTE_PINE) += zte/board-pine.o
++
++lib-$(CONFIG_SAMSUNG_GTS7FEWIFI) += samsung/board-gts7fewifi.o
+--- a/main/boot-fdt.c
++++ b/main/boot-fdt.c
+@@ -6,7 +6,7 @@
+ #include <drivers/ramdisk-handler.h>
+ #include <lib/debug.h>
+ 
+-static char fdt_buf[CONFIG_FDT_BUF_SIZE];
++static char fdt_buf[CONFIG_FDT_BUF_SIZE] __attribute__((aligned(8)));
+ 
+ void patch_dtb(void** dt)
+ {
+--- a/soc/Kconfig
++++ b/soc/Kconfig
+@@ -231,6 +231,10 @@
+ 		help
+ 		  Say Y if your device uses this Qualcomm SoC
+ 
++	config SM7325
++		bool "Support for Qualcomm SM7325"
++		select QUALCOMM
++
+ 	config SM8450
+ 		bool "Support for QUALCOMM SM8450"
+ 		select QUALCOMM
+--- /dev/null
++++ b/board/samsung/board-gts7fewifi.c
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <board.h>
++
++/* Keep the firmware state intact until Linux takes over. */
++struct board_data board_ops = {
++    .name = "samsung-gts7fewifi",
++};
+--- /dev/null
++++ b/configs/gts7fewifi_defconfig
+@@ -0,0 +1,8 @@
++CONFIG_POSITION_INDEPENDENT=y
++CONFIG_LINUX_KRNL_HEADER_IMG=y
++CONFIG_SM7325=y
++CONFIG_SAMSUNG_GTS7FEWIFI=y
++# CONFIG_COMPRESS_GZIP is not set
++CONFIG_TEXT_BASE=0xa1000000
++CONFIG_PAYLOAD_ENTRY=0xa2000000
++CONFIG_RAMDISK_ENTRY=0xa3000000

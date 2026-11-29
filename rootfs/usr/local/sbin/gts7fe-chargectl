@@ -1,0 +1,559 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""SM-T733 charging service (mainline, BOOT protected29 or later; USB host protected33).
+
+USB-PD sink on the SM5714 (requests 9 V, else 5 V) plus SM5714 charger limits
+taken from Samsung's stock device tree and sec_battery. Temperatures come from
+the battery thermistor (gts7fe-thermistor), not the fuel gauge, which self-heats.
+
+Writes:
+  PD 0x33 (a80000.i2c):  PD_CNTL1, PD_CNTL4, RX_BUF_ST, RX_BUF, TX buffer, TX_REQ.
+  CHG 0x49 (98c000.i2c): VBUSCNTL 0x15, CHGCNTL2 0x18, CHGCNTL4 0x1A (float, bits 0-5),
+                         CNTL1 0x13 bit 3 (charge enable; seen off after a reboot).
+Reading INT1-INT5 (0x01-0x05) clears them; nothing else uses them.
+
+USB host mode (only when the kernel has the USB role switch): when an OTG adapter
+is plugged in, turn on the 5 V boost and set the port role to host.
+  PD 0x33:  CC_CNTL1 0x29 (dual-role), CC_CNTL3 0x2B, PD_CNTL2 0x39 (bits 0-1).
+  CHG 0x49: CNTL2 0x14 (mode, bits 0-3), BSTCNTL1 0x23 (5.1 V, 900 mA).
+  MUIC 0x25: CNTL 0x05 bit 1 (BC1.2 off), MANUAL_SW 0x06 (D+/D- to the port).
+Register values are those of Samsung's 5.4 sm5714 drivers.
+"""
+import ctypes
+import fcntl
+import json
+import os
+import runpy
+import signal
+import sys
+import time
+
+PD, CHG, MUIC = 0x33, 0x49, 0x25
+INT1, CC_STATUS, PD_CNTL1, PD_CNTL4, PD_STATE3 = 0x01, 0x28, 0x38, 0x3B, 0xD8
+RX_HEADER, RX_PAYLOAD, RX_BUF, RX_BUF_ST = 0x42, 0x44, 0x5E, 0x5F
+TX_HEADER, TX_PAYLOAD, TX_REQ = 0x60, 0x62, 0x7E
+VBUSCNTL, CHGCNTL2, CHGCNTL4 = 0x15, 0x18, 0x1A
+
+RX_DONE, HRST_RCVD = 0x01, 0x20          # INT4
+ACCEPT, REJECT, PING, PS_RDY, GET_SINK_CAP, WAIT, SOFT_RESET = 3, 4, 5, 6, 8, 12, 13
+SOURCE_CAP, REQUEST, SINK_CAP = 1, 2, 4
+
+# Samsung stock limits (live-merged.dtb)
+MAX_INPUT_MA = 3000                      # max_input_current; rp_current_rp3
+RP2_INPUT_MA = 1500                      # rp_current_rp2
+MAX_CHARGE_MA = 3200                     # max_charging_current
+LOW_MA = 500                             # default USB / unknown
+FLOAT_MV, WARM_FLOAT_MV = 4380, 4150     # chg_float_voltage, high_temp_float
+WARM_C, HOT_C = 42.0, 50.0               # wire_normal_warm / wire_warm_overheat
+COOL_C, COLD_C, FREEZE_C = 15.0, 5.0, 0.0
+COOL_MA, COLD_MA, MIN_MA = 2700, 900, 110
+HYSTERESIS_C = 2.0
+
+CHG_CNTL1, CHARGE_ENABLE = 0x13, 0x08    # ENQ4FET: battery gets nothing when clear
+CC_CNTL1, CC_CNTL3, PD_CNTL2 = 0x29, 0x2B, 0x39
+CHG_STATUS1, CHG_STATUS3, CHG_CNTL2, BSTCNTL1 = 0x0D, 0x0F, 0x14, 0x23
+CC_DRP, CC_OP_EN, PD_DFP_SRC = 0x41, 0x80, 0x03
+MODE_CHARGE, MODE_OTG = 0x05, 0x07
+BOOST_5V1_900MA = 0x46                   # BSTCNTL1: bits 0-3 voltage, 6-7 current
+OTG_FAULT = 0x04                         # STATUS3: boost overcurrent
+VBUS_OK = 0x01                           # STATUS1
+OTG_MIN_SOC = 15.0
+MUIC_CNTL, MANUAL_SW = 0x05, 0x06
+BC12_OFF, SW_MANUAL, SW_USB = 0x02, 0x80, 0x09
+ROLE = "/sys/class/usb_role/a600000.usb-role-switch/role"
+POWER_STATE = "/run/s7fe-power/state.json"
+
+PD_WAIT_S = 3.0      # after attach, how long to wait for a PD offer before using Rp
+RAISE_S = 0.5        # after PS_RDY / Rp decision, before raising limits
+
+
+def header(msg_type, count, msg_id):
+    """Sink, UFP, PD revision 2.0 message header."""
+    return (msg_type & 0x1F) | (1 << 6) | ((msg_id & 7) << 9) | ((count & 7) << 12)
+
+
+def parse_header(h):
+    return h & 0x1F, (h >> 12) & 7, (h >> 9) & 7, bool(h & 0x8000)
+
+
+def choose_offer(pdos):
+    """(position, mV, mA): the fixed 9 V offer, else fixed 5 V. Never above 9 V."""
+    found = {}
+    for pos, v in enumerate(pdos, 1):
+        if v >> 30 == 0:
+            mv = ((v >> 10) & 0x3FF) * 50
+            if mv in (5000, 9000):
+                found.setdefault(mv, (pos, mv, min((v & 0x3FF) * 10, MAX_INPUT_MA)))
+    return found.get(9000) or found.get(5000)
+
+
+def request_object(pos, ma):
+    # bit 24: no USB suspend; operating and maximum current in 10 mA units
+    return (pos << 28) | (1 << 24) | ((ma // 10) << 10) | (ma // 10)
+
+
+def sink_capabilities():
+    return [(100 << 10) | (MAX_INPUT_MA // 10), (180 << 10) | (MAX_INPUT_MA // 10)]
+
+
+class Sink:
+    """PD message handling only; hardware access goes through `io.send`."""
+
+    def __init__(self, io):
+        self.io = io
+        self.reset()
+
+    def reset(self):
+        self.msg_id, self.last_rx_id = 0, None
+        self.state, self.offer, self.pending = "wait_caps", None, None
+
+    def send(self, msg_type, objects=()):
+        self.io.send(header(msg_type, len(objects), self.msg_id), list(objects))
+        self.msg_id = (self.msg_id + 1) & 7
+
+    def handle(self, hdr, objects):
+        mtype, count, rx_id, extended = parse_header(hdr)
+        if extended:
+            return "extended message ignored"
+        if count == 0 and mtype == SOFT_RESET:
+            self.reset()
+            self.send(ACCEPT)
+            return "Soft_Reset: accepted"
+        if count and mtype == SOURCE_CAP:
+            self.last_rx_id = rx_id
+            found = choose_offer(objects[:count])
+            if not found:
+                return "no 5 V or 9 V offer; nothing requested"
+            pos, mv, ma = found
+            self.send(REQUEST, [request_object(pos, ma)])
+            self.state, self.pending = "wait_accept", (mv, ma)
+            return f"requested {mv / 1000:g} V {ma} mA"
+        if rx_id == self.last_rx_id:
+            return "duplicate ignored"
+        self.last_rx_id = rx_id
+        if count == 0:
+            if mtype == ACCEPT and self.state == "wait_accept":
+                self.state = "wait_ps_rdy"
+                return "Accept"
+            if mtype == PS_RDY and self.state == "wait_ps_rdy":
+                self.state, self.offer = "contract", self.pending
+                return f"PS_RDY: {self.offer[0] / 1000:g} V contract"
+            if mtype in (REJECT, WAIT) and self.state == "wait_accept":
+                self.state = "contract" if self.offer else "wait_caps"
+                return "request refused"
+            if mtype == GET_SINK_CAP:
+                self.send(SINK_CAP, sink_capabilities())
+                return "sent Sink_Capabilities"
+            if mtype == PING:
+                return "Ping"
+            self.send(REJECT)
+            return f"control {mtype}: rejected"
+        return f"data message {mtype} ignored"
+
+
+def input_limit(cc, offer, pd_pending, since_attach):
+    """Input current limit (mA) wanted, before temperature."""
+    if cc & 0x07 != 1:
+        return LOW_MA
+    if offer:
+        return offer[1]
+    if pd_pending or since_attach < PD_WAIT_S:
+        return LOW_MA
+    return {0x08: RP2_INPUT_MA, 0x10: MAX_INPUT_MA}.get(cc & 0x18, LOW_MA)
+
+
+class Thermal:
+    """Samsung battery temperature bands with hysteresis."""
+
+    def __init__(self):
+        self.hot = self.warm = False
+
+    def limits(self, temp_c, input_ma):
+        """-> (input mA, charge mA, float mV)"""
+        if temp_c is None:
+            return LOW_MA, LOW_MA, WARM_FLOAT_MV
+        self.hot = temp_c >= (HOT_C - HYSTERESIS_C if self.hot else HOT_C)
+        self.warm = temp_c >= (WARM_C - HYSTERESIS_C if self.warm else WARM_C)
+        float_mv = WARM_FLOAT_MV if self.warm else FLOAT_MV
+        if self.hot or temp_c < FREEZE_C:
+            return min(input_ma, LOW_MA), MIN_MA, float_mv
+        charge = MAX_CHARGE_MA
+        if temp_c < COLD_C:
+            charge = COLD_MA
+        elif temp_c < COOL_C:
+            charge = COOL_MA
+        if input_ma <= LOW_MA:
+            charge = min(charge, LOW_MA)
+        return input_ma, charge, float_mv
+
+
+def set_role(role):
+    # Always write: while a switch is in progress the file still reads the old
+    # role, and skipping on that left the port in device mode after a restart.
+    with open(ROLE, "w") as f:
+        f.write(role)
+
+
+def battery_soc():
+    try:
+        with open(POWER_STATE) as f:
+            s = json.load(f)
+        if s.get("ok") and abs(time.time() - s["time"]) < 10:
+            return s["soc_pct"]
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def boost_off(cr, cw):
+    value = cr(CHG_CNTL2)
+    if value & 0x0F == MODE_OTG:
+        cw(CHG_CNTL2, (value & 0xF0) | MODE_CHARGE)
+
+
+def data_switch(mr, mw, host):
+    """Route D+/D- for host mode (Samsung's com_to_usb), or back to automatic.
+
+    With no VBUS from outside the chip leaves the data lines open, so nothing
+    on an adapter is seen until they are switched by hand.
+    """
+    sw, cntl = mr(MANUAL_SW), mr(MUIC_CNTL)
+    if host:
+        mw(MUIC_CNTL, cntl | BC12_OFF)
+        mw(MANUAL_SW, (sw & 0x40) | SW_MANUAL | SW_USB)
+    elif sw & SW_MANUAL:                 # untouched in automatic mode
+        mw(MANUAL_SW, sw & 0x40)
+        mw(MUIC_CNTL, cntl & ~BC12_OFF & 0xFF)
+
+
+class Otg:
+    """5 V out and host role while a sink (OTG adapter) is on the port.
+
+    pr/pw: PD chip register read/write; cr/cw: charger; mr/mw: USB switch (MUIC);
+    role: sets the USB role.
+    After a fault or a refusal for battery or heat, nothing is retried until the
+    adapter is unplugged.
+    """
+
+    def __init__(self, pr, pw, cr, cw, mr, mw, role):
+        self.pr, self.pw, self.cr, self.cw, self.role = pr, pw, cr, cw, role
+        self.mr, self.mw = mr, mw
+        self.on = self.blocked = False
+        self.seen = 0
+        self.why = None
+
+    def note(self, text):
+        if text != self.why:
+            print(f"otg: {text}", flush=True)
+            self.why = text
+
+    def start_port(self, cc):
+        boost_off(self.cr, self.cw)      # never inherit a boost from a crash
+        data_switch(self.mr, self.mw, False)
+        self.role("device")
+        self.dual_role(cc)
+
+    def dual_role(self, cc):
+        # Changing the CC mode drops a live connection: only on an empty port.
+        if cc & 0x07 == 0 and self.pr(CC_CNTL1) != CC_DRP:
+            self.pw(CC_CNTL1, CC_DRP)
+            self.pw(CC_CNTL3, CC_OP_EN)
+
+    def stop(self):
+        boost_off(self.cr, self.cw)
+        self.on = False
+        self.role("device")
+        data_switch(self.mr, self.mw, False)
+        self.pw(PD_CNTL2, self.pr(PD_CNTL2) & ~PD_DFP_SRC & 0xFF)
+
+    def start(self):
+        self.pw(PD_CNTL1, 0x00)          # no PD messages while we are the source
+        self.pw(PD_CNTL2, self.pr(PD_CNTL2) | PD_DFP_SRC)
+        self.cw(BSTCNTL1, (self.cr(BSTCNTL1) & 0x30) | BOOST_5V1_900MA)
+        self.cw(CHG_CNTL2, (self.cr(CHG_CNTL2) & 0xF0) | MODE_OTG)
+        self.on = True
+        data_switch(self.mr, self.mw, True)
+        self.role("host")
+
+    def step(self, cc, soc, temp_c):
+        """One poll. True when the adapter has just gone: restore the sink side."""
+        if cc & 0x07 != 2:
+            used = self.on or self.blocked or self.seen
+            if self.on:
+                self.stop()
+                self.note("adapter removed: boost off, role device")
+            elif used:
+                self.pw(PD_CNTL2, self.pr(PD_CNTL2) & ~PD_DFP_SRC & 0xFF)
+            self.blocked, self.seen, self.why = False, 0, None
+            if used and cc & 0x07 == 0:
+                self.pw(CC_CNTL3, CC_OP_EN)
+            self.dual_role(cc)           # e.g. started with a charger attached
+            return bool(used)
+        self.seen += 1
+        if self.blocked or self.seen < 2:
+            return False
+        reason = None
+        if soc is None or temp_c is None:
+            reason = "no battery reading"
+        elif soc < OTG_MIN_SOC:
+            reason = f"battery below {OTG_MIN_SOC:g} %"
+        elif temp_c >= HOT_C:
+            reason = "battery too hot"
+        elif self.on and self.cr(CHG_STATUS3) & OTG_FAULT:
+            reason = "boost overcurrent"
+        if reason:
+            if self.on:
+                self.stop()
+            self.blocked = True
+            self.note(f"{reason}: boost off until the adapter is unplugged")
+        elif not self.on:
+            if self.cr(CHG_STATUS1) & VBUS_OK:
+                self.note("5 V already present on the port: boost stays off")
+            else:
+                self.start()
+                self.note("adapter: boost on (5.1 V, 900 mA), role host")
+        return False
+
+
+def vbus_code(ma):
+    return ((ma - 100) // 25) & 0x7F
+
+
+def chg_code(ma):
+    return 7 + (ma * 1000 - 109375) // 15625
+
+
+def float_code(mv):
+    return (mv - 4050) // 10 + 6          # valid for 4.05-4.62 V
+
+
+class Msg(ctypes.Structure):
+    _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16),
+                ("len", ctypes.c_uint16), ("buf", ctypes.POINTER(ctypes.c_uint8))]
+
+
+class Rdwr(ctypes.Structure):
+    _fields_ = [("msgs", ctypes.POINTER(Msg)), ("nmsgs", ctypes.c_uint32)]
+
+
+def open_bus(ctrl):
+    base = f"/sys/bus/platform/devices/{ctrl}"
+    if not os.path.isdir(base):
+        sys.exit(f"{ctrl} is not in this kernel's device tree")
+    if not os.path.exists(base + "/driver"):
+        with open("/sys/module/i2c_qcom_geni/parameters/allow_manual_probe", "w") as f:
+            f.write("1")
+        try:
+            with open("/sys/bus/platform/drivers/geni_i2c/bind", "w") as f:
+                f.write(ctrl)
+        except OSError:
+            if not os.path.exists(base + "/driver"):
+                raise
+    for _ in range(25):
+        for name in os.listdir(base):
+            if name.startswith("i2c-") and os.path.exists(f"/dev/{name}"):
+                return os.open(f"/dev/{name}", os.O_RDWR)
+        time.sleep(0.2)
+    sys.exit(f"{ctrl}: no /dev/i2c node")
+
+
+def read(fd, addr, reg, n=1):
+    w, r = (ctypes.c_uint8 * 1)(reg), (ctypes.c_uint8 * n)()
+    m = (Msg * 2)(Msg(addr, 0, 1, w), Msg(addr, 1, n, r))
+    fcntl.ioctl(fd, 0x0707, Rdwr(m, 2))
+    return bytes(r)
+
+
+def write(fd, addr, reg, *data):
+    w = (ctypes.c_uint8 * (1 + len(data)))(reg, *data)
+    fcntl.ioctl(fd, 0x0707, Rdwr((Msg * 1)(Msg(addr, 0, len(w), w)), 1))
+
+
+def enable_charging(chg):
+    """Set the charge-enable bit if clear, the way Samsung's chg_set_enq4fet does."""
+    value = read(chg, CHG, CHG_CNTL1)[0]
+    if value & CHARGE_ENABLE or read(chg, CHG, CHG_CNTL2)[0] & 0x0F == MODE_OTG:
+        return False
+    old = read(chg, CHG, VBUSCNTL)[0]
+    write(chg, CHG, VBUSCNTL, (old & 0x80) | vbus_code(LOW_MA))
+    time.sleep(0.02)
+    write(chg, CHG, CHG_CNTL1, value | CHARGE_ENABLE)
+    return True
+
+
+def apply(chg, input_ma, charge_ma, float_mv):
+    """Write only what differs (the hardware may change limits on re-plug)."""
+    changed = enable_charging(chg)
+    for reg, mask, value in ((CHGCNTL4, 0x3F, float_code(float_mv)),
+                             (VBUSCNTL, 0x7F, vbus_code(input_ma)),
+                             (CHGCNTL2, 0xFF, chg_code(charge_ma))):
+        old = read(chg, CHG, reg)[0]
+        new = (old & ~mask & 0xFF) | value
+        if new != old:
+            write(chg, CHG, reg, new)
+            changed = True
+    return changed
+
+
+class Port:
+    def __init__(self, fd):
+        self.fd = fd
+
+    def r(self, reg, n=1):
+        return read(self.fd, PD, reg, n)
+
+    def w(self, reg, *data):
+        write(self.fd, PD, reg, *data)
+
+    def send(self, hdr, objects):
+        self.w(TX_HEADER, hdr & 0xFF, hdr >> 8)
+        if objects:
+            self.w(TX_PAYLOAD, *b"".join(o.to_bytes(4, "little") for o in objects))
+        self.w(TX_REQ, 0x07)
+
+    def receive(self):
+        hdr = int.from_bytes(self.r(RX_HEADER, 2), "little")
+        count = (hdr >> 12) & 7
+        raw = self.r(RX_PAYLOAD, count * 4) if count else b""
+        self.w(RX_BUF, 0x80)
+        return hdr, [int.from_bytes(raw[i:i + 4], "little") for i in range(0, len(raw), 4)]
+
+    def enable(self):
+        if self.r(PD_STATE3)[0] & 0x06:
+            self.w(PD_CNTL4, 0x01)
+        self.w(RX_BUF_ST, 0x10)
+        self.w(PD_CNTL4, 0x08)           # protocol reset
+        self.w(PD_CNTL1, 0x08)           # PD on
+        self.r(INT1, 5)
+
+    def hard_reset(self):
+        self.w(PD_CNTL4, 0x04)           # send Hard Reset
+        time.sleep(0.1)
+        self.w(PD_CNTL4, 0x01)           # "reset done": protocol layer listens again
+
+
+def main():
+    chg = open_bus("98c000.i2c")
+
+    def cr(reg):
+        return read(chg, CHG, reg)[0]
+
+    def cw(reg, value):
+        write(chg, CHG, reg, value)
+    def mr(reg):
+        return read(chg, MUIC, reg)[0]
+
+    def mw(reg, value):
+        write(chg, MUIC, reg, value)
+    host_capable = os.path.exists(ROLE)  # absent on kernels without host mode
+    if "--safe" in sys.argv:
+        apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+        if host_capable:
+            boost_off(cr, cw)
+            set_role("device")
+            data_switch(mr, mw, False)
+        return
+    port = Port(open_bus("a80000.i2c"))
+    battery_c = runpy.run_path("/usr/local/sbin/gts7fe-thermistor",
+                               run_name="lib")["read_battery_c"]
+    sink, thermal = Sink(port), Thermal()
+
+    def stop(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    os.makedirs("/run/s7fe-charge", exist_ok=True)
+    # No realtime priority: a SCHED_FIFO poller pins the CPU frequency governor
+    # to maximum on every wake-up.
+    os.nice(-5)
+
+    attached, attach_at, ready_at, next_slow = False, 0.0, 0.0, 0.0
+    want, last, hard_resets, temp = LOW_MA, None, 0, None
+    apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+    otg = None
+    if host_capable:
+        otg = Otg(lambda r: port.r(r)[0], port.w, cr, cw, mr, mw, set_role)
+        otg.start_port(port.r(CC_STATUS)[0])
+    port.enable()
+    if port.r(CC_STATUS)[0] & 0x07 == 1:
+        # Something is already plugged in with an unknown contract: reset the
+        # connection so a PD source returns to 5 V and offers again.
+        port.hard_reset()
+    try:
+        while True:
+            now = time.monotonic()
+            ints = port.r(INT1, 5)
+            if otg and otg.on:
+                ints = bytes(5)              # PD is off while we power the port
+            if ints[3] & HRST_RCVD:
+                hard_resets += 1
+                apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+                want, attach_at = LOW_MA, now
+                sink.reset()
+                port.w(PD_CNTL4, 0x01)
+                print(f"hard reset from source ({hard_resets})", flush=True)
+            if ints[3] & RX_DONE:
+                hdr, objs = port.receive()
+                if (hdr & 0x1F) == SOURCE_CAP and (hdr >> 12) & 7:
+                    apply(chg, LOW_MA, LOW_MA, FLOAT_MV)    # before any voltage change
+                    want = LOW_MA
+                result = sink.handle(hdr, objs)
+                ready_at = time.monotonic()
+                print(f"rx 0x{hdr:04x} {result}", flush=True)
+                next_slow = 0 if sink.state == "contract" else now + 0.2
+                continue
+            if now >= next_slow:
+                next_slow = now + 0.25
+                cc = port.r(CC_STATUS)[0]
+                if otg and otg.step(cc, battery_soc(), battery_c()):
+                    sink.reset()
+                    port.enable()
+                present = cc & 0x07 == 1
+                if present != attached:
+                    attached, attach_at, ready_at = present, now, now
+                    if not present:
+                        apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+                        sink.reset()
+                        hard_resets, want = 0, LOW_MA
+                        port.enable()
+                    print(f"{'attached' if present else 'detached'} CC_STATUS=0x{cc:02x}", flush=True)
+                pending = sink.state in ("wait_accept", "wait_ps_rdy")
+                target = input_limit(cc, sink.offer, pending, now - attach_at) if attached else LOW_MA
+                if pending:
+                    target = LOW_MA
+                if target <= want:
+                    want, ready_at = target, now
+                elif now - ready_at >= RAISE_S:
+                    want = target
+                temp = battery_c()
+                limits = thermal.limits(temp, want)
+                changed = apply(chg, *limits)
+                volts = sink.offer[0] if sink.offer else 5000
+                state = (limits, volts, attached)
+                if state != last:
+                    print(f"{volts / 1000:g} V  input {limits[0]} mA  charge {limits[1]} mA  "
+                          f"float {limits[2]} mV  battery {temp if temp is None else round(temp, 1)} C"
+                          f"  wrote={changed}", flush=True)
+                    last = state
+                with open("/run/s7fe-charge/state.tmp", "w") as f:
+                    json.dump({"attached": attached, "volts_mv": volts, "input_ma": limits[0],
+                               "charge_ma": limits[1], "float_mv": limits[2], "cc_status": cc,
+                               "pd_state": sink.state, "temp_c": temp, "time": time.time(),
+                               "otg_boost": bool(otg and otg.on)}, f)
+                os.replace("/run/s7fe-charge/state.tmp", "/run/s7fe-charge/state.json")
+            # PD replies are due within ~25 ms: poll fast only while negotiating.
+            waiting = sink.state in ("wait_accept", "wait_ps_rdy")
+            fresh = attached and sink.state == "wait_caps" and now - attach_at < PD_WAIT_S
+            time.sleep(0.003 if waiting else 0.008 if fresh else 0.012)
+    finally:
+        if otg and otg.on:
+            otg.stop()
+        apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+        if sink.offer and sink.offer[0] > 5000:
+            port.hard_reset()            # return the source to 5 V before leaving
+            time.sleep(0.05)
+        port.w(PD_CNTL1, 0x00)
+
+
+if __name__ == "__main__":
+    main()

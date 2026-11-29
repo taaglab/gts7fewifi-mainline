@@ -1,0 +1,16 @@
+# Never commit build output, firmware, device data or keys.
+build/
+firmware/
+*.img
+*.bin
+*.mbn
+*.elf
+*.mdt
+*.b[0-9][0-9]
+*.ko
+*.so
+*.pem
+*.cpio.gz
+*.dtb
+*.tar*
+__pycache__/

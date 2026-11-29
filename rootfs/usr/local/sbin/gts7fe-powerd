@@ -1,0 +1,205 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""SM-T733 power meter daemon (mainline).
+
+Reads the SM5714 fuel gauge (I2C 0x71) and charger status (0x49) on QUP0 SE3
+(98c000.i2c) and publishes /run/s7fe-power/state.json once a second for the
+GNOME panel meter.
+
+Read-only by design. The only bus write is the fuel gauge's SRAM read-address
+pointer (register 0x8C), which is how every SRAM value is read (the stock 5.4
+driver does the same thing on every read). Nothing else is ever written.
+
+Scaling follows Samsung's sm5714_fuelgauge.c (5.4 kernel):
+  VBAT   SRAM 0x03: mV = 2700 +/- (raw & 0x7fff) * 10 / 109
+  I      SRAM 0x05: mA = (raw & 0x7fff) * 1000 / 2044, bit15 = discharge;
+                    x2.5 when AUX_STAT bit 0x0400 is set
+  SOC    SRAM 0x00: % = raw / 256
+  TEMP   SRAM 0x07: 0.1 C = (raw & 0x7fff) * 10 * 2989 >> 19, bit15 = negative
+"""
+import ctypes
+import fcntl
+import json
+import os
+import sys
+import time
+
+CONTROLLER = "98c000.i2c"
+PROBE_SWITCH = "/sys/module/i2c_qcom_geni/parameters/allow_manual_probe"
+OUT_DIR = "/run/s7fe-power"
+OUT = OUT_DIR + "/state.json"
+
+FG, CHG = 0x71, 0x49
+FG_DEVICE_ID, FG_SYSTEM_STATUS, FG_AUX_STAT = 0x00, 0x10, 0x22
+FG_SRAM_RADDR, FG_SRAM_RDATA = 0x8C, 0x8D
+SRAM_SOC, SRAM_VBAT, SRAM_CURRENT, SRAM_TEMP = 0x00, 0x03, 0x05, 0x07
+SRAM_VBAT_AVG, SRAM_CURRENT_AVG = 0x08, 0x09
+CHG_STATUS1, CHG_STATUS2 = 0x0D, 0x0E
+
+SAMPLE_HZ = 4          # bus samples per second
+DESIGN_MAH = 10090     # POWER_SUPPLY_CHARGE_FULL_DESIGN from the 5.4 driver
+
+I2C_RDWR, I2C_M_RD = 0x0707, 0x0001
+
+
+class I2cMsg(ctypes.Structure):
+    _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16),
+                ("len", ctypes.c_uint16), ("buf", ctypes.POINTER(ctypes.c_uint8))]
+
+
+class I2cRdwr(ctypes.Structure):
+    _fields_ = [("msgs", ctypes.POINTER(I2cMsg)), ("nmsgs", ctypes.c_uint32)]
+
+
+class Bus:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDWR)
+
+    def _xfer(self, *msgs):
+        arr = (I2cMsg * len(msgs))(*msgs)
+        fcntl.ioctl(self.fd, I2C_RDWR, I2cRdwr(arr, len(msgs)))
+
+    def read(self, addr, reg, n):
+        wbuf = (ctypes.c_uint8 * 1)(reg)
+        rbuf = (ctypes.c_uint8 * n)()
+        for attempt in range(3):
+            try:
+                self._xfer(I2cMsg(addr, 0, 1, wbuf), I2cMsg(addr, I2C_M_RD, n, rbuf))
+                return bytes(rbuf)
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.005)
+
+    def byte(self, addr, reg):
+        return self.read(addr, reg, 1)[0]
+
+    def word(self, addr, reg):
+        lo, hi = self.read(addr, reg, 2)
+        return lo | hi << 8
+
+    def set_sram_addr(self, sram):
+        # The single permitted write: the fuel gauge SRAM read pointer.
+        buf = (ctypes.c_uint8 * 3)(FG_SRAM_RADDR, sram & 0xFF, sram >> 8)
+        self._xfer(I2cMsg(FG, 0, 3, buf))
+
+    def sram(self, sram):
+        self.set_sram_addr(sram)
+        return self.word(FG, FG_SRAM_RDATA)
+
+
+def start_controller():
+    """Bind the manual-probe controller (same mechanism as gts7fe-spen-up)."""
+    drv = "/sys/bus/platform/drivers/geni_i2c"
+    if not os.path.exists(f"{drv}/{CONTROLLER}"):
+        if not os.path.exists(f"/sys/bus/platform/devices/{CONTROLLER}"):
+            return None, "battery I2C bus not in this kernel's device tree (needs protected23)"
+        if os.path.exists(PROBE_SWITCH):
+            with open(PROBE_SWITCH, "w") as f:
+                f.write("1")
+        try:
+            with open(f"{drv}/bind", "w") as f:
+                f.write(CONTROLLER)
+        except OSError as e:
+            return None, f"could not start {CONTROLLER}: {e}"
+    for _ in range(25):
+        for name in os.listdir(f"/sys/bus/platform/devices/{CONTROLLER}"):
+            if name.startswith("i2c-") and os.path.exists(f"/dev/{name}"):
+                return f"/dev/{name}", None
+        time.sleep(0.2)
+    return None, f"{CONTROLLER} started but no /dev/i2c node appeared"
+
+
+def mv(raw):
+    return 2700 - (raw & 0x7FFF) * 10 / 109 if raw & 0x8000 else 2700 + raw * 10 / 109
+
+
+def ma(raw, aux):
+    val = (raw & 0x7FFF) * 1000 / 2044
+    if raw & 0x8000:
+        val = -val
+    if aux & 0x0400:
+        val *= 2.5
+    return val
+
+
+def publish(state):
+    state["time"] = time.time()
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, OUT)
+
+
+def main():
+    os.makedirs(OUT_DIR, mode=0o755, exist_ok=True)
+    dev, err = start_controller()
+    while dev is None:
+        publish({"ok": False, "error": err})
+        print(f"gts7fe-powerd: {err}", file=sys.stderr, flush=True)
+        time.sleep(30)
+        dev, err = start_controller()
+
+    bus = Bus(dev)
+    dev_id = bus.word(FG, FG_DEVICE_ID)
+    print(f"gts7fe-powerd: {dev} fuel gauge id 0x{dev_id:04x}", flush=True)
+
+    window = []
+    errors = 0
+    period = 1.0 / SAMPLE_HZ
+    next_pub = time.monotonic()
+    while True:
+        t0 = time.monotonic()
+        try:
+            sys_stat = bus.word(FG, FG_SYSTEM_STATUS)
+            aux = bus.word(FG, FG_AUX_STAT)
+            v = mv(bus.sram(SRAM_VBAT))
+            i = 0.0 if sys_stat & 0x8000 else ma(bus.sram(SRAM_CURRENT), aux)
+            window.append((v, i, v * i / 1e6))
+            errors = 0
+        except OSError as e:
+            errors += 1
+            if errors >= 8:
+                publish({"ok": False, "error": f"I2C read failed: {e}"})
+
+        if t0 >= next_pub and window:
+            next_pub = t0 + 1.0
+            try:
+                st1, st2 = bus.byte(CHG, CHG_STATUS1), bus.byte(CHG, CHG_STATUS2)
+                soc = bus.sram(SRAM_SOC) / 256
+                traw = bus.sram(SRAM_TEMP)
+                temp = ((traw & 0x7FFF) * 10 * 2989 >> 19) / 10 * (-1 if traw & 0x8000 else 1)
+                v_avg = mv(bus.sram(SRAM_VBAT_AVG))
+                i_avg = ma(bus.sram(SRAM_CURRENT_AVG), aux)
+                n = len(window)
+                p = sum(s[2] for s in window) / n
+                cur = sum(s[1] for s in window) / n
+                state = {
+                    "ok": True,
+                    "power_w": round(p, 3),            # + into battery, - out of battery
+                    "voltage_v": round(sum(s[0] for s in window) / n / 1000, 3),
+                    "current_ma": round(cur, 1),
+                    "power_avg_w": round(v_avg * i_avg / 1e6, 3),   # fuel gauge's own average
+                    "soc_pct": round(soc, 1),
+                    "temp_c": temp,
+                    "usb_power": bool(st1 & 0x01),
+                    "charging": bool(st2 & 0x08),
+                    "full": bool(st2 & 0x20),
+                    "samples": n,
+                }
+                rem = DESIGN_MAH * soc / 100
+                if cur < -20:
+                    state["hours_left"] = round(rem / -cur, 2)
+                elif cur > 20 and soc < 100:
+                    state["hours_to_full"] = round((DESIGN_MAH - rem) / cur, 2)
+                publish(state)
+            except OSError as e:
+                print(f"gts7fe-powerd: status read failed: {e}", file=sys.stderr, flush=True)
+            window = []
+
+        time.sleep(max(0.0, period - (time.monotonic() - t0)))
+
+
+if __name__ == "__main__":
+    main()

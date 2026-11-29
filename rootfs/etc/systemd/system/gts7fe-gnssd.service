@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=GPS for the Galaxy Tab S7 FE on mainline (s7fe-gnssd: NMEA for GeoClue, modem on demand)
+ConditionKernelVersion=>=7
+After=network.target
+
+[Service]
+Type=simple
+# Same daemon as on 5.4; only the modem unit differs, via a mainline copy of its config.
+BindReadOnlyPaths=/etc/gts7fe-gnss.conf:/etc/s7fe-gnss.conf
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/s7fe-gnssd
+ExecStopPost=-/bin/systemctl stop --no-block gts7fe-gnss-modem.service
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

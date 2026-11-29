@@ -1,0 +1,7 @@
+{
+  "uuid": "s7fe-battery-status@local",
+  "name": "S7 FE Battery Status",
+  "description": "Shows the tablet fuel-gauge estimate in the GNOME system status area.",
+  "shell-version": ["48"],
+  "version": 2
+}

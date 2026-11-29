@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+// base5, audio stage 1: main microphone (DMIC1) on mainline.
+// Samsung's ADSP firmware speaks Q6 APR (apr_audio_svc) and owns LPASS, so the
+// VA macro gets its clocks and votes from the ADSP (q6afecc), as on SM8250/RB5,
+// instead of Kodiak's Chromebook LPASS clock controllers (left disabled).
+// DMIC0/1 pair: LPI GPIO6 clock / GPIO7 data (stock cdc_dmic01_pinctrl),
+// DMIC clock 2.4 MHz (see below). The DMICs run off an
+// always-on 1.8 V rail (stock VA macro names no mic supply).
+
+&lpass_va_macro {
+    clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+             <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+             <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+    clock-names = "mclk", "macro", "dcodec";
+    /delete-property/ power-domains;
+    /delete-property/ power-domain-names;
+    pinctrl-0 = <&lpass_dmic01_clk>, <&lpass_dmic01_data>;
+    pinctrl-names = "default";
+    // base6: 2.4 MHz, Samsung's working rate (stock qcom,tx-dmic-sample-rate).
+    // At the VA low-power 600 kHz these mics output nothing (verified live:
+    // silent at 600 kHz, -22..-27 dBFS room sound at 2.4 and 1.2 MHz).
+    qcom,dmic-sample-rate = <2400000>;
+    status = "okay";
+};
+
+&sound {
+    compatible = "qcom,sm8250-sndcard";
+    model = "Samsung-Galaxy-Tab-S7-FE";
+
+    mm1-dai-link {
+        link-name = "MultiMedia1";
+
+        cpu {
+            sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+        };
+    };
+
+    va-dai-link {
+        link-name = "VA Capture";
+
+        cpu {
+            sound-dai = <&q6afedai VA_CODEC_DMA_TX_0>;
+        };
+
+        platform {
+            sound-dai = <&q6routing>;
+        };
+
+        codec {
+            sound-dai = <&lpass_va_macro 0>;
+        };
+    };
+};

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Run GNOME inside the Adreno-backed Weston diagnostic session
+Wants=s7fe-diag-touch.service
+Requires=s7fe-diag-adreno.service
+After=s7fe-diag-adreno.service s7fe-diag-touch.service
+Conflicts=s7fe-diag-native-gnome.service
+
+[Service]
+User=@GTS7FE_USER@
+Type=simple
+RuntimeDirectory=s7fe-diag-desktop
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=XDG_RUNTIME_DIR=/run/s7fe-diag-desktop
+Environment=LIBSEAT_BACKEND=seatd
+Environment=DRI_PRIME=platform-3d00000_gpu
+ExecStart=/bin/sh /run/s7fe-diag-v16/desktop-start.sh nested
+RuntimeMaxSec=10min
+TimeoutStopSec=5s

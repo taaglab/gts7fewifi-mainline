@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# avahi-daemon joins the mDNS groups (224.0.0.251 / ff02::fb); the Wi-Fi
+# driver programs joined groups into firmware as wake patterns, so every LAN
+# mDNS announcement wakes the tablet. Stop avahi while asleep.
+STATE=/run/s7fe-mdns-sleep
+case "$1" in
+  pre)
+    if systemctl -q is-active avahi-daemon.service; then
+      touch "$STATE"
+      systemctl stop avahi-daemon.socket avahi-daemon.service
+    fi ;;
+  post)
+    [ -e "$STATE" ] || exit 0
+    rm -f "$STATE"
+    systemctl start avahi-daemon.socket avahi-daemon.service ;;
+esac
+exit 0

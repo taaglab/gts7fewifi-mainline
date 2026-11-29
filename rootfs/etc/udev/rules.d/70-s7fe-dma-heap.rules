@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# SM-T733 cameras: libcamera's software ISP allocates buffers from the system dma-heap.
+# Default is root-only; let the video group (desktop user) use it.
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"

@@ -1,0 +1,1417 @@
+Subject: [PATCH 03/14] ASoC: cs35l45: SM-T733 speaker protection and tuning
+
+Loads and verifies the stock protection firmware and per-device calibration before the amps turn on.
+
+---
+diff --git a/sound/soc/codecs/cs35l45.c b/sound/soc/codecs/cs35l45.c
+--- a/sound/soc/codecs/cs35l45.c
++++ b/sound/soc/codecs/cs35l45.c
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/gpio/consumer.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/property.h>
+ #include <linux/firmware.h>
+@@ -47,7 +48,7 @@
+ 				      struct regmap *regmap,
+ 				      const enum cs35l45_cspl_mboxcmd cmd)
+ {
+-	unsigned int sts = 0, i;
++	unsigned int sts = 0, i, retries = 5;
+ 	int ret;
+ 
+ 	if (!cs35l45->dsp.cs_dsp.running) {
+@@ -55,6 +56,9 @@
+ 		return -EPERM;
+ 	}
+ 
++	/* Samsung acknowledges each command through the virtual mailbox IRQ. */
++	if (cs35l45_gts7fe_board())
++		reinit_completion(&cs35l45->gts7fe_mbox_ack);
+ 	// Set mailbox cmd
+ 	ret = regmap_write(regmap, CS35L45_DSP_VIRT1_MBOX_1, cmd);
+ 	if (ret < 0) {
+@@ -63,8 +67,23 @@
+ 		return ret;
+ 	}
+ 
++	if (cs35l45_gts7fe_board()) {
++		if (!wait_for_completion_timeout(&cs35l45->gts7fe_mbox_ack,
++						msecs_to_jiffies(100))) {
++			dev_err(cs35l45->dev, "SM-T733 mailbox command %u ACK timeout\n", cmd);
++			return -ETIMEDOUT;
++		}
++		ret = regmap_read(regmap, CS35L45_DSP_MBOX_2, &sts);
++		if (ret)
++			return ret;
++		if (!cs35l45_check_cspl_mbox_sts(cmd, sts)) {
++			dev_err(cs35l45->dev, "SM-T733 mailbox command %u invalid state %u\n", cmd, sts);
++			return -ENOMSG;
++		}
++		return 0;
++	}
+ 	// Read mailbox status and verify it is appropriate for the given cmd
+-	for (i = 0; i < 5; i++) {
++	for (i = 0; i < retries; i++) {
+ 		usleep_range(1000, 1100);
+ 
+ 		ret = regmap_read(regmap, CS35L45_DSP_MBOX_2, &sts);
+@@ -95,6 +114,8 @@
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
++		if (cs35l45_gts7fe_board())
++			return cs35l45_gts7fe_on(cs35l45);
+ 		regmap_write(cs35l45->regmap, CS35L45_GLOBAL_ENABLES,
+ 			     CS35L45_GLOBAL_EN_MASK);
+ 
+@@ -102,6 +123,8 @@
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
+ 		usleep_range(CS35L45_PRE_GLOBAL_DIS_US, CS35L45_PRE_GLOBAL_DIS_US + 100);
++		if (cs35l45_gts7fe_board())
++			return cs35l45_gts7fe_off(cs35l45);
+ 
+ 		regmap_write(cs35l45->regmap, CS35L45_GLOBAL_ENABLES, 0);
+ 		break;
+@@ -124,29 +147,79 @@
+ 		if (cs35l45->dsp.cs_dsp.booted)
+ 			return 0;
+ 
++		if (cs35l45_gts7fe_board()) {
++			ret = cs35l45_gts7fe_firmware_check(cs35l45);
++			if (ret)
++				return ret;
++			WRITE_ONCE(cs35l45->gts7fe_coeff_valid, false);
++			ret = cs35l45_gts7fe_tune(cs35l45);
++			if (ret)
++				return ret;
++			/* Stock loader forces PLL throughout firmware/coefficient loading. */
++			ret = regmap_set_bits(cs35l45->regmap, CS35L45_REFCLK_INPUT,
++					      CS35L45_PLL_FORCE_EN_MASK);
++			if (ret)
++				return ret;
++		}
+ 		return wm_adsp_early_event(w, kcontrol, event);
+ 	case SND_SOC_DAPM_POST_PMU:
+ 		if (cs35l45->dsp.cs_dsp.running)
+ 			return 0;
+ 
+-		regmap_set_bits(cs35l45->regmap, CS35L45_PWRMGT_CTL,
+-				   CS35L45_MEM_RDY_MASK);
+-
+-		return wm_adsp_event(w, kcontrol, event);
++		ret = regmap_set_bits(cs35l45->regmap, CS35L45_PWRMGT_CTL,
++				      CS35L45_MEM_RDY_MASK);
++		if (ret && cs35l45_gts7fe_board())
++			goto gts7fe_fail;
++
++		if (!cs35l45_gts7fe_board())
++			return wm_adsp_event(w, kcontrol, event);
++		/* The pre_run hook applies calibration after boot_work, before start. */
++		reinit_completion(&cs35l45->gts7fe_mbox_ack);
++		ret = wm_adsp_event(w, kcontrol, event);
++		if (ret)
++			goto gts7fe_fail;
++		if (!wait_for_completion_timeout(&cs35l45->gts7fe_mbox_ack,
++						msecs_to_jiffies(100))) {
++			ret = -ETIMEDOUT;
++			goto gts7fe_fail;
++		}
++		ret = regmap_clear_bits(cs35l45->regmap, CS35L45_REFCLK_INPUT,
++					CS35L45_PLL_FORCE_EN_MASK);
++		if (ret)
++			goto gts7fe_fail;
++		/* Reinit belongs to a resumed DSP with its transport clock available. */
++		WRITE_ONCE(cs35l45->gts7fe_cal_valid, false);
++		dev_info(cs35l45->dev, "SM-T733 DSP boot acknowledged; muted protection preparation required\n");
++		return 0;
+ 	case SND_SOC_DAPM_PRE_PMD:
+ 		if (cs35l45->dsp.preloaded)
+ 			return 0;
+ 
++		WRITE_ONCE(cs35l45->gts7fe_cal_valid, false);
++		WRITE_ONCE(cs35l45->gts7fe_coeff_valid, false);
+ 		if (cs35l45->dsp.cs_dsp.running) {
+ 			ret = wm_adsp_event(w, kcontrol, event);
+ 			if (ret)
+ 				return ret;
+ 		}
+ 
+-		return wm_adsp_early_event(w, kcontrol, event);
++		ret = wm_adsp_early_event(w, kcontrol, event);
++		if (!ret && cs35l45_gts7fe_board())
++			ret = regmap_clear_bits(cs35l45->regmap, CS35L45_REFCLK_INPUT,
++						CS35L45_PLL_FORCE_EN_MASK);
++		return ret;
+ 	default:
+ 		return 0;
+ 	}
++gts7fe_fail:
++	if (regmap_clear_bits(cs35l45->regmap, CS35L45_REFCLK_INPUT,
++			      CS35L45_PLL_FORCE_EN_MASK))
++		dev_err(cs35l45->dev, "SM-T733 failed to release preload PLL vote\n");
++	WRITE_ONCE(cs35l45->gts7fe_cal_valid, false);
++	if (cs35l45_gts7fe_off(cs35l45))
++		dev_err(cs35l45->dev, "SM-T733 protection failure: output-off write failed\n");
++	dev_err(cs35l45->dev, "SM-T733 protection initialization failed (%d)\n", ret);
++	return ret;
+ }
+ 
+ static int cs35l45_dsp_audio_ev(struct snd_soc_dapm_widget *w,
+@@ -154,14 +227,21 @@
+ {
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct cs35l45_private *cs35l45 = snd_soc_component_get_drvdata(component);
++	int ret;
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		return cs35l45_set_cspl_mbox_cmd(cs35l45, cs35l45->regmap,
+-						 CSPL_MBOX_CMD_RESUME);
++		ret = cs35l45_set_cspl_mbox_cmd(cs35l45, cs35l45->regmap,
++					      CSPL_MBOX_CMD_RESUME);
++		if (ret)
++			cs35l45_gts7fe_fault(cs35l45);
++		return ret;
+ 	case SND_SOC_DAPM_PRE_PMD:
+-		return cs35l45_set_cspl_mbox_cmd(cs35l45, cs35l45->regmap,
+-						 CSPL_MBOX_CMD_PAUSE);
++		ret = cs35l45_set_cspl_mbox_cmd(cs35l45, cs35l45->regmap,
++					      CSPL_MBOX_CMD_PAUSE);
++		if (ret)
++			cs35l45_gts7fe_fault(cs35l45);
++		return ret;
+ 	default:
+ 		return 0;
+ 	}
+@@ -218,6 +298,9 @@
+ 	unsigned int amp_state;
+ 	int ret;
+ 
++	if (cs35l45_gts7fe_board() && ucontrol->value.integer.value[0] != AMP_MODE_SPK)
++		return -EPERM;
++
+ 	if ((ucontrol->value.integer.value[0] == cs35l45->amplifier_mode) ||
+ 	    (ucontrol->value.integer.value[0] > AMP_MODE_RCV))
+ 		return 0;
+@@ -394,19 +477,64 @@
+ 	SOC_DAPM_ENUM("ASP_TX5 Source", cs35l45_asp_tx_enums[4]),
+ };
+ 
++/* Fixed protection inputs on this board cannot be rerouted while powered. */
++static int cs35l45_gts7fe_dsp_put(struct snd_kcontrol *kcontrol,
++				struct snd_ctl_elem_value *ucontrol)
++{
++	const struct soc_enum *e = (const void *)kcontrol->private_value;
++	unsigned int item = ucontrol->value.enumerated.item[0], expected;
++
++	if (!cs35l45_gts7fe_board())
++		return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
++	if (item >= e->items)
++		return -EINVAL;
++	switch (e->reg) {
++	case CS35L45_DSP1RX1_INPUT:
++	case CS35L45_DSP1RX2_INPUT: expected = CS35L45_PCM_SRC_ASP_RX1; break;
++	case CS35L45_DSP1RX3_INPUT: expected = CS35L45_PCM_SRC_VMON; break;
++	case CS35L45_DSP1RX4_INPUT: expected = CS35L45_PCM_SRC_IMON; break;
++	case CS35L45_DSP1RX5_INPUT: expected = CS35L45_PCM_SRC_VDD_BATTMON; break;
++	case CS35L45_DSP1RX6_INPUT: expected = CS35L45_PCM_SRC_VDD_BSTMON; break;
++	case CS35L45_DSP1RX7_INPUT: expected = CS35L45_PCM_SRC_CLASSH_TGT; break;
++	case CS35L45_DSP1RX8_INPUT: expected = CS35L45_PCM_SRC_VDD_BATTMON; break;
++	default: return -EINVAL;
++	}
++	if (e->values[item] != expected)
++		return -EPERM;
++	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
++}
++
+ static const struct snd_kcontrol_new cs35l45_dsp_muxes[] = {
+-	SOC_DAPM_ENUM("DSP_RX1 Source", cs35l45_dsp_rx_enums[0]),
+-	SOC_DAPM_ENUM("DSP_RX2 Source", cs35l45_dsp_rx_enums[1]),
+-	SOC_DAPM_ENUM("DSP_RX3 Source", cs35l45_dsp_rx_enums[2]),
+-	SOC_DAPM_ENUM("DSP_RX4 Source", cs35l45_dsp_rx_enums[3]),
+-	SOC_DAPM_ENUM("DSP_RX5 Source", cs35l45_dsp_rx_enums[4]),
+-	SOC_DAPM_ENUM("DSP_RX6 Source", cs35l45_dsp_rx_enums[5]),
+-	SOC_DAPM_ENUM("DSP_RX7 Source", cs35l45_dsp_rx_enums[6]),
+-	SOC_DAPM_ENUM("DSP_RX8 Source", cs35l45_dsp_rx_enums[7]),
++	SOC_DAPM_ENUM_EXT("DSP_RX1 Source", cs35l45_dsp_rx_enums[0],
++			  snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dsp_put),
++	SOC_DAPM_ENUM_EXT("DSP_RX2 Source", cs35l45_dsp_rx_enums[1],
++			  snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dsp_put),
++	SOC_DAPM_ENUM_EXT("DSP_RX3 Source", cs35l45_dsp_rx_enums[2],
++			  snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dsp_put),
++	SOC_DAPM_ENUM_EXT("DSP_RX4 Source", cs35l45_dsp_rx_enums[3],
++			  snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dsp_put),
++	SOC_DAPM_ENUM_EXT("DSP_RX5 Source", cs35l45_dsp_rx_enums[4],
++			  snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dsp_put),
++	SOC_DAPM_ENUM_EXT("DSP_RX6 Source", cs35l45_dsp_rx_enums[5],
++			  snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dsp_put),
++	SOC_DAPM_ENUM_EXT("DSP_RX7 Source", cs35l45_dsp_rx_enums[6],
++			  snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dsp_put),
++	SOC_DAPM_ENUM_EXT("DSP_RX8 Source", cs35l45_dsp_rx_enums[7],
++			  snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dsp_put),
+ };
+ 
++static int cs35l45_gts7fe_dac_put(struct snd_kcontrol *kcontrol,
++				struct snd_ctl_elem_value *ucontrol)
++{
++	if (cs35l45_gts7fe_board() && ucontrol->value.enumerated.item[0] != 0 &&
++	    ucontrol->value.enumerated.item[0] != 3) /* Zero or DSP_TX1 */
++		return -EPERM;
++	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
++}
++
+ static const struct snd_kcontrol_new cs35l45_dac_muxes[] = {
+-	SOC_DAPM_ENUM("DACPCM Source", cs35l45_dacpcm_enums[0]),
++	SOC_DAPM_ENUM_EXT("DACPCM Source", cs35l45_dacpcm_enums[0],
++			   snd_soc_dapm_get_enum_double, cs35l45_gts7fe_dac_put),
+ };
+ static const struct snd_kcontrol_new amp_en_ctl =
+ 	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+@@ -419,7 +547,13 @@
+ 	SND_SOC_DAPM_OUT_DRV_E("DSP1", SND_SOC_NOPM, 0, 0, NULL, 0,
+ 				cs35l45_dsp_audio_ev,
+ 				SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+-	SND_SOC_DAPM_SUPPLY("GLOBAL_EN", SND_SOC_NOPM, 0, 0,
++	/*
++	 * SM-T733: subseq 1 so GLOBAL_EN powers up after the subseq-0 protection
++	 * monitor supplies (VMON/IMON/TEMPMON/VDD_BATTMON/VDD_BSTMON _EN), and down
++	 * before them. The board output gate in its POST_PMU event requires the
++	 * monitors to be powered; same-stage supplies had no guaranteed order.
++	 */
++	SND_SOC_DAPM_SUPPLY_S("GLOBAL_EN", 1, SND_SOC_NOPM, 0, 0,
+ 			    cs35l45_global_en_ev,
+ 			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+ 	SND_SOC_DAPM_SUPPLY("ASP_EN", CS35L45_BLOCK_ENABLES2, CS35L45_ASP_EN_SHIFT, 0, NULL, 0),
+@@ -591,20 +725,183 @@
+ static DECLARE_TLV_DB_SCALE(amp_gain_tlv, 1000, 300, 0);
+ static const DECLARE_TLV_DB_SCALE(cs35l45_dig_pcm_vol_tlv, -10225, 25, true);
+ 
++static int cs35l45_gts7fe_verified_get(struct snd_kcontrol *kcontrol,
++				     struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cs35l45_private *cs35l45 = snd_soc_component_get_drvdata(component);
++
++	ucontrol->value.integer.value[0] = cs35l45_gts7fe_board() &&
++		READ_ONCE(cs35l45->gts7fe_cal_valid) && !READ_ONCE(cs35l45->gts7fe_fault);
++	return 0;
++}
++
++/* Diagnostic preparation runs the protection DSP, never the amplifier.
++ * Userspace supplies zero PCM over MM2 with AMP switches off first.
++ */
++static int cs35l45_gts7fe_prepare(struct cs35l45_private *cs35l45, long action)
++{
++	unsigned int value;
++	int ret;
++
++	if (!cs35l45_gts7fe_board() || action != 1)
++		return -EPERM;
++	WRITE_ONCE(cs35l45->gts7fe_cal_valid, false);
++	ret = cs35l45_gts7fe_off(cs35l45);
++	if (ret)
++		return ret;
++	if (!cs35l45->dsp.cs_dsp.running || !cs35l45->dsp.cs_dsp.booted ||
++	    !cs35l45->sysclk_set || cs35l45->slot_count != 4 ||
++	    cs35l45->slot_width != 32 || READ_ONCE(cs35l45->gts7fe_fault))
++		return -EPERM;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_GLOBAL_ENABLES, &value);
++	if (ret || value)
++		return ret ? ret : -EPERM;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_BLOCK_ENABLES, &value);
++	if (ret || (value & CS35L45_AMP_EN_MASK))
++		return ret ? ret : -EPERM;
++	ret = cs35l45_set_cspl_mbox_cmd(cs35l45, cs35l45->regmap, CSPL_MBOX_CMD_RESUME);
++	if (ret)
++		goto fail;
++	ret = cs35l45_set_cspl_mbox_cmd(cs35l45, cs35l45->regmap, CSPL_MBOX_CMD_STOP_PRE_REINIT);
++	if (ret)
++		goto fail;
++	/* Stock cirrus_cal playback restore settles100ms after STOP. */
++	msleep(100);
++	ret = cs35l45_gts7fe_reload_coefficients(cs35l45);
++	if (ret)
++		goto fail;
++	ret = cs35l45_gts7fe_apply_cal(cs35l45);
++	if (ret)
++		goto fail;
++	ret = cs35l45_set_cspl_mbox_cmd(cs35l45, cs35l45->regmap, CSPL_MBOX_CMD_REINIT);
++	if (ret)
++		goto fail;
++	/* Stock completion allows100ms for profile/calibration reinit to settle. */
++	msleep(100);
++	ret = cs35l45_set_cspl_mbox_cmd(cs35l45, cs35l45->regmap, CSPL_MBOX_CMD_PAUSE);
++	if (ret)
++		goto fail;
++	ret = cs35l45_gts7fe_check_cal(cs35l45);
++	if (ret)
++		goto fail;
++	WRITE_ONCE(cs35l45->gts7fe_cal_valid, true);
++	dev_info(cs35l45->dev, "SM-T733 muted protection preparation verified; output remains off\n");
++	return 1;
++fail:
++	WRITE_ONCE(cs35l45->gts7fe_cal_valid, false);
++	cs35l45_gts7fe_fault(cs35l45);
++	dev_err(cs35l45->dev, "SM-T733 muted protection preparation failed (%d)\n", ret);
++	return ret;
++}
++
++static int cs35l45_gts7fe_prepare_put(struct snd_kcontrol *kcontrol,
++				   struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cs35l45_private *cs35l45 = snd_soc_component_get_drvdata(component);
++	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
++	int ret;
++
++	/* Serialize against DSP power-down and all DAPM route changes. */
++	snd_soc_dapm_mutex_lock(dapm);
++	ret = cs35l45_gts7fe_prepare(cs35l45, ucontrol->value.integer.value[0]);
++	snd_soc_dapm_mutex_unlock(dapm);
++	return ret;
++}
++
++static int cs35l45_gts7fe_coefficients_get(struct snd_kcontrol *kcontrol,
++					 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cs35l45_private *cs35l45 = snd_soc_component_get_drvdata(component);
++
++	ucontrol->value.integer.value[0] = READ_ONCE(cs35l45->gts7fe_coeff_valid);
++	return 0;
++}
++
++static const struct snd_kcontrol_new cs35l45_gts7fe_controls[] = {
++	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++	  .name = "Protection Coefficients Loaded",
++	  .access = SNDRV_CTL_ELEM_ACCESS_READ,
++	  .info = snd_ctl_boolean_mono_info,
++	  .get = cs35l45_gts7fe_coefficients_get },
++	SOC_SINGLE_BOOL_EXT("Protection Prepare Switch", 0,
++		cs35l45_gts7fe_verified_get, cs35l45_gts7fe_prepare_put),
++	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++	  .name = "Protection Calibration Verified",
++	  .access = SNDRV_CTL_ELEM_ACCESS_READ,
++	  .info = snd_ctl_boolean_mono_info,
++	  .get = cs35l45_gts7fe_verified_get },
++	/* Stock 5.4 control; muting is always safe, output path clears it. */
++	SOC_SINGLE("AMP Mute", CS35L45_AMP_OUTPUT_MUTE, 0, 1, 0),
++};
++
++static int cs35l45_gts7fe_analog_put(struct snd_kcontrol *kcontrol,
++				   struct snd_ctl_elem_value *ucontrol)
++{
++	if (cs35l45_gts7fe_board() && ucontrol->value.integer.value[0] != 3)
++		return -EPERM;
++	return snd_soc_put_volsw(kcontrol, ucontrol);
++}
++
++static int cs35l45_gts7fe_digital_get(struct snd_kcontrol *kcontrol,
++				    struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	int steps;
++
++	if (!cs35l45_gts7fe_board())
++		return snd_soc_get_volsw_sx(kcontrol, ucontrol);
++	/*
++	 * snd_soc_get_volsw_sx clamps the element to mc->max (48), so 0 dB
++	 * would read back as 48 and be stored/restored as -90 dB. Decode the
++	 * same 10-bit field the board put writes: element = steps + 409.
++	 */
++	steps = sign_extend32((snd_soc_component_read(component,
++			CS35L45_AMP_PCM_CONTROL) >> 1) & 0x3ff, 9);
++	ucontrol->value.integer.value[0] = clamp(steps + 409, 0, 457);
++	return 0;
++}
++
++static int cs35l45_gts7fe_digital_put(struct snd_kcontrol *kcontrol,
++				    struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	long v = ucontrol->value.integer.value[0];
++	unsigned int field;
++
++	if (!cs35l45_gts7fe_board())
++		return snd_soc_put_volsw_sx(kcontrol, ucontrol);
++	/*
++	 * Element v is (v - 409) * 0.25 dB: 0 = -102.25 dB, 409 = 0 dB. The
++	 * generic sx helper validates against mc->max (48), so it can only
++	 * write -102.25..-90.25 dB and never 0 dB (a restored 48 left the amps
++	 * at -90 dB). Write bits [10:1] of AMP_PCM_CONTROL directly as the
++	 * 10-bit two's-complement step count; snd_soc_get_volsw_sx decodes the
++	 * same encoding. SM-T733 never allows gain above 0 dB.
++	 */
++	if (v < 0 || v > 409)
++		return -EPERM;
++	field = ((unsigned int)(v - 409) & 0x3ff) << 1;
++	return snd_soc_component_update_bits(component, CS35L45_AMP_PCM_CONTROL,
++					     0x3ff << 1, field);
++}
++
+ static const struct snd_kcontrol_new cs35l45_controls[] = {
+ 	SOC_ENUM_EXT("Amplifier Mode", amplifier_mode_enum,
+ 		     cs35l45_amplifier_mode_get, cs35l45_amplifier_mode_put),
+-	SOC_SINGLE_TLV("Analog PCM Volume", CS35L45_AMP_GAIN,
++	SOC_SINGLE_EXT_TLV("Analog PCM Volume", CS35L45_AMP_GAIN,
+ 			CS35L45_AMP_GAIN_PCM_SHIFT,
+ 			CS35L45_AMP_GAIN_PCM_MASK >> CS35L45_AMP_GAIN_PCM_SHIFT,
+-			0, amp_gain_tlv),
++			0, snd_soc_get_volsw, cs35l45_gts7fe_analog_put, amp_gain_tlv),
+ 	/* Ignore bit 0: it is beyond the resolution of TLV_DB_SCALE */
+-	SOC_SINGLE_S_TLV("Digital PCM Volume",
++	SOC_SINGLE_S_EXT_TLV("Digital PCM Volume",
+ 			 CS35L45_AMP_PCM_CONTROL,
+ 			 CS35L45_AMP_VOL_PCM_SHIFT + 1,
+ 			 -409, 48,
+ 			 (CS35L45_AMP_VOL_PCM_WIDTH - 1) - 1,
+-			 0, cs35l45_dig_pcm_vol_tlv),
++			 0, cs35l45_gts7fe_digital_get, cs35l45_gts7fe_digital_put, cs35l45_dig_pcm_vol_tlv),
+ 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
+ 	WM_ADSP_FW_CONTROL("DSP1", 0),
+ };
+@@ -782,6 +1079,28 @@
+ 	return 0;
+ }
+ 
++static int cs35l45_asp_set_channel_map(struct snd_soc_dai *dai,
++				     unsigned int tx_num, const unsigned int *tx,
++				     unsigned int rx_num, const unsigned int *rx)
++{
++	struct cs35l45_private *cs35l45 = snd_soc_component_get_drvdata(dai->component);
++	unsigned int value, mask = CS35L45_ASP_RX1_SLOT_MASK | CS35L45_ASP_RX2_SLOT_MASK;
++	int ret;
++
++	if (!cs35l45_gts7fe_board())
++		return -ENOTSUPP;
++	if (tx_num || rx_num != 2 || !rx || rx[0] > 1 || rx[1] > 1 || rx[0] == rx[1])
++		return -EINVAL;
++	value = rx[0] << CS35L45_ASP_RX1_SLOT_SHIFT | rx[1] << CS35L45_ASP_RX2_SLOT_SHIFT;
++	ret = regmap_update_bits(cs35l45->regmap, CS35L45_ASP_FRAME_CONTROL5, mask, value);
++	if (ret)
++		return ret;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_ASP_FRAME_CONTROL5, &mask);
++	if (ret)
++		return ret;
++	return (mask & (CS35L45_ASP_RX1_SLOT_MASK | CS35L45_ASP_RX2_SLOT_MASK)) == value ? 0 : -EIO;
++}
++
+ static int cs35l45_asp_set_sysclk(struct snd_soc_dai *dai,
+ 				  int clk_id, unsigned int freq, int dir)
+ {
+@@ -850,6 +1169,7 @@
+ 	.set_fmt = cs35l45_asp_set_fmt,
+ 	.hw_params = cs35l45_asp_hw_params,
+ 	.set_tdm_slot = cs35l45_asp_set_tdm_slot,
++	.set_channel_map = cs35l45_asp_set_channel_map,
+ 	.set_sysclk = cs35l45_asp_set_sysclk,
+ 	.mute_stream = cs35l45_mute_stream,
+ };
+@@ -880,8 +1200,13 @@
+ static int cs35l45_component_probe(struct snd_soc_component *component)
+ {
+ 	struct cs35l45_private *cs35l45 = snd_soc_component_get_drvdata(component);
++	int ret;
+ 
+-	return wm_adsp2_component_probe(&cs35l45->dsp, component);
++	ret = wm_adsp2_component_probe(&cs35l45->dsp, component);
++	if (ret || !cs35l45_gts7fe_board())
++		return ret;
++	return snd_soc_add_component_controls(component, cs35l45_gts7fe_controls,
++					     ARRAY_SIZE(cs35l45_gts7fe_controls));
+ }
+ 
+ static void cs35l45_component_remove(struct snd_soc_component *component)
+@@ -981,6 +1306,14 @@
+ {
+ 	struct cs35l45_private *cs35l45 = dev_get_drvdata(dev);
+ 
++	/*
++	 * SM-T733: never hibernate the DSP. Samsung stock leaves "Hibernate Mode"
++	 * Off (5.4 never hibernated these amps) and on this board the wake
++	 * (OUT_OF_HIBERNATE mailbox) times out, leaving the amp stuck until reset.
++	 */
++	if (cs35l45_gts7fe_board())
++		return 0;
++
+ 	if (!cs35l45->dsp.preloaded || !cs35l45->dsp.cs_dsp.running)
+ 		return 0;
+ 
+@@ -1000,6 +1333,10 @@
+ 	struct cs35l45_private *cs35l45 = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	/* SM-T733: no hibernation, so nothing to wake (see runtime_suspend). */
++	if (cs35l45_gts7fe_board())
++		return 0;
++
+ 	if (!cs35l45->dsp.preloaded || !cs35l45->dsp.cs_dsp.running)
+ 		return 0;
+ 
+@@ -1145,6 +1482,8 @@
+ 
+ 	switch (cmd) {
+ 	case EVENT_SPEAKER_STATUS:
++		if (data == 2 || data == 4)
++			cs35l45_gts7fe_fault(cs35l45);
+ 		switch (data) {
+ 		case 1:
+ 			speak_status = "All Clear";
+@@ -1177,6 +1516,8 @@
+ 	unsigned int mbox_val;
+ 	int ret = 0;
+ 
++	if (cs35l45_gts7fe_board())
++		complete(&cs35l45->gts7fe_mbox_ack);
+ 	ret = regmap_read(cs35l45->regmap, CS35L45_DSP_VIRT2_MBOX_3, &mbox_val);
+ 	if (!ret && mbox_val)
+ 		cs35l45_dsp_virt2_mbox3_irq_handle(cs35l45, mbox_val & CS35L45_MBOX3_CMD_MASK,
+@@ -1238,6 +1579,7 @@
+ 	else
+ 		dev_err(cs35l45->dev, "%s condition detected!\n", cs35l45_irqs[i].name);
+ 
++	cs35l45_gts7fe_fault(cs35l45);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -1314,6 +1656,15 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (of_machine_is_compatible("samsung,gts7fewifi")) {
++		ret = regmap_write(cs35l45->regmap, CS35L45_GLOBAL_ENABLES, 0);
++		if (ret)
++			return ret;
++		ret = regmap_clear_bits(cs35l45->regmap, CS35L45_BLOCK_ENABLES,
++					CS35L45_AMP_EN_MASK);
++		if (ret)
++			return ret;
++	}
+ 	cs35l45->amplifier_mode = AMP_MODE_SPK;
+ 
+ 	return 0;
+@@ -1354,6 +1705,11 @@
+ 	dsp->part = "cs35l45";
+ 	dsp->fw = 9; /* 9 is WM_ADSP_FW_SPK_PROT in wm_adsp.c */
+ 	dsp->toggle_preload = true;
++	/* No coefficient-free firmware fallback on this board. */
++	if (of_machine_is_compatible("samsung,gts7fewifi"))
++		dsp->bin_mandatory = true;
++	if (cs35l45_gts7fe_board())
++		dsp->pre_run = cs35l45_gts7fe_pre_run;
+ 	dsp->cs_dsp.num = 1;
+ 	dsp->cs_dsp.type = WMFW_HALO;
+ 	dsp->cs_dsp.rev = 0;
+@@ -1379,6 +1735,9 @@
+ 	unsigned long irq_pol = IRQF_ONESHOT | IRQF_SHARED;
+ 	int ret, i, irq;
+ 
++	mutex_init(&cs35l45->gts7fe_lock);
++	init_completion(&cs35l45->gts7fe_mbox_ack);
++
+ 	cs35l45->vdd_batt = devm_regulator_get(dev, "vdd-batt");
+ 	if (IS_ERR(cs35l45->vdd_batt))
+ 		return dev_err_probe(dev, PTR_ERR(cs35l45->vdd_batt),
+diff --git a/sound/soc/codecs/cs35l45.h b/sound/soc/codecs/cs35l45.h
+--- a/sound/soc/codecs/cs35l45.h
++++ b/sound/soc/codecs/cs35l45.h
+@@ -11,6 +11,7 @@
+ #ifndef CS35L45_H
+ #define CS35L45_H
+ 
++#include <linux/completion.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+@@ -65,6 +66,9 @@
+ #define CS35L45_LDPM_CONFIG			0x00006404
+ #define CS35L45_AMP_PCM_CONTROL			0x00007000
+ #define CS35L45_AMP_PCM_HPF_TST			0x00007004
++/* Stock Samsung 5.4 driver: "AMP Mute" (bit 0), output driver config. */
++#define CS35L45_AMP_OUTPUT_MUTE			0x00007C04
++#define CS35L45_AMP_OUTPUT_DRV			0x00007C08
+ #define CS35L45_AMP_GAIN			0x00007800
+ #define CS35L45_IRQ1_CFG			0x0000E000
+ #define CS35L45_IRQ1_STATUS			0x0000E004
+@@ -180,6 +184,8 @@
+ #define CS35L45_BST_ENABLE			0x02
+ 
+ /* BLOCK_ENABLES2 */
++#define CS35L45_GTS7FE_BBPE_EN_MASK BIT(13)
++#define CS35L45_GTS7FE_SYNC_EN_MASK BIT(8)
+ #define CS35L45_ASP_EN_SHIFT			27
+ #define CS35L45_AMP_DRE_EN_SHIFT		20
+ #define CS35L45_AMP_DRE_EN_MASK		BIT(20)
+@@ -491,6 +497,15 @@
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator *vdd_batt;
+ 	struct regulator *vdd_a;
++	struct mutex gts7fe_lock;
++	struct completion gts7fe_mbox_ack;
++	bool gts7fe_fw_verified;
++	bool gts7fe_coeff_valid;
++	bool gts7fe_tuned;
++	bool gts7fe_cal_valid;
++	bool gts7fe_fault;
++	u32 gts7fe_rdc;
++	u32 gts7fe_ambient;
+ 	bool initialized;
+ 	bool sysclk_set;
+ 	u8 slot_width;
+@@ -503,6 +518,17 @@
+ 	struct regmap_irq_chip_data *irq_data;
+ };
+ 
++bool cs35l45_gts7fe_board(void);
++int cs35l45_gts7fe_pre_run(struct wm_adsp *dsp);
++int cs35l45_gts7fe_reload_coefficients(struct cs35l45_private *cs35l45);
++int cs35l45_gts7fe_off(struct cs35l45_private *cs35l45);
++int cs35l45_gts7fe_on(struct cs35l45_private *cs35l45);
++void cs35l45_gts7fe_fault(struct cs35l45_private *cs35l45);
++int cs35l45_gts7fe_tune(struct cs35l45_private *cs35l45);
++int cs35l45_gts7fe_firmware_check(struct cs35l45_private *cs35l45);
++int cs35l45_gts7fe_apply_cal(struct cs35l45_private *cs35l45);
++int cs35l45_gts7fe_check_cal(struct cs35l45_private *cs35l45);
++
+ extern const struct dev_pm_ops cs35l45_pm_ops;
+ extern const struct regmap_config cs35l45_i2c_regmap;
+ extern const struct regmap_config cs35l45_spi_regmap;
+diff --git a/sound/soc/codecs/cs35l45-tables.c b/sound/soc/codecs/cs35l45-tables.c
+--- a/sound/soc/codecs/cs35l45-tables.c
++++ b/sound/soc/codecs/cs35l45-tables.c
+@@ -158,9 +158,23 @@
+ 	case CS35L45_DSP1RX7_INPUT:
+ 	case CS35L45_DSP1RX8_INPUT:
+ 	case CS35L45_HVLV_CONFIG:
++	case 0x00003c00:
++	case 0x00003c04:
++	case 0x00003c08:
++	case 0x00003c0c:
++	case 0x00003c10:
++	case 0x00003c14:
++	case 0x00003c20:
++	case 0x00003c24:
++	case 0x00003c28:
++	case 0x00006408:
++	case 0x0000640c:
++	case 0x00006410:
+ 	case CS35L45_AMP_PCM_CONTROL:
+ 	case CS35L45_AMP_GAIN:
+ 	case CS35L45_AMP_PCM_HPF_TST:
++	case CS35L45_AMP_OUTPUT_MUTE:
++	case CS35L45_AMP_OUTPUT_DRV:
+ 	case CS35L45_IRQ1_CFG:
+ 	case CS35L45_IRQ1_STATUS:
+ 	case CS35L45_IRQ1_EINT_1 ... CS35L45_IRQ1_EINT_18:
+@@ -218,6 +232,8 @@
+ 	case CS35L45_GLOBAL_ENABLES:
+ 	case CS35L45_ERROR_RELEASE:
+ 	case CS35L45_AMP_PCM_HPF_TST:	/* not cachable */
++	case CS35L45_AMP_OUTPUT_MUTE:	/* SM-T733: always read hardware */
++	case CS35L45_AMP_OUTPUT_DRV:
+ 	case CS35L45_PWRMGT_STS:
+ 	case CS35L45_IRQ1_STATUS:
+ 	case CS35L45_IRQ1_EINT_1 ... CS35L45_IRQ1_EINT_18:
+diff --git a/sound/soc/codecs/cs35l45-gts7fe.c b/sound/soc/codecs/cs35l45-gts7fe.c
+new file mode 100644
+--- /dev/null
++++ b/sound/soc/codecs/cs35l45-gts7fe.c
+@@ -0,0 +1,614 @@
++// SPDX-License-Identifier: GPL-2.0
++/* SM-T733: Samsung tuning and device-bound CS35L46 protection prerequisites. */
++#include <crypto/sha2.h>
++#include <linux/crc32.h>
++#include <linux/firmware.h>
++#include <linux/module.h>
++#include <linux/slab.h>
++#include <linux/of.h>
++#include <linux/unaligned.h>
++#include <linux/firmware/cirrus/wmfw.h>
++#include "cs35l45.h"
++
++#define GTS7FE_CSPL 0xcd
++#define GTS7FE_VIMON 0xf204
++#define GTS7FE_EFFICIENCY 0xf205
++
++static const u8 gts7fe_coeff_sha[] = {
++		0xc8,0xd5,0x7a,0x60,0x6f,0xad,0xe5,0x18,0x07,0xed,0x66,0x5b,0x8f,0x6b,0x32,0xdc,
++		0x11,0xec,0x72,0x5b,0x8c,0xd9,0x3f,0xf0,0xbf,0xd7,0xbc,0x24,0xe1,0xa5,0x34,0xbc };
++
++struct gts7fe_tuning_field { unsigned int reg, mask, value; };
++#include "cs35l45-gts7fe-tuning.h"
++
++bool cs35l45_gts7fe_board(void)
++{
++	return of_machine_is_compatible("samsung,gts7fewifi");
++}
++
++static int gts7fe_off_raw(struct cs35l45_private *cs35l45)
++{
++	int a, b;
++
++	a = regmap_write(cs35l45->regmap, CS35L45_GLOBAL_ENABLES, 0);
++	b = regmap_clear_bits(cs35l45->regmap, CS35L45_BLOCK_ENABLES,
++			      CS35L45_AMP_EN_MASK);
++	return a ? a : b;
++}
++
++int cs35l45_gts7fe_off(struct cs35l45_private *cs35l45)
++{
++	guard(mutex)(&cs35l45->gts7fe_lock);
++	return gts7fe_off_raw(cs35l45);
++}
++
++void cs35l45_gts7fe_fault(struct cs35l45_private *cs35l45)
++{
++	int ret;
++
++	if (!cs35l45_gts7fe_board())
++		return;
++	guard(mutex)(&cs35l45->gts7fe_lock);
++	WRITE_ONCE(cs35l45->gts7fe_fault, true);
++	WRITE_ONCE(cs35l45->gts7fe_cal_valid, false);
++	ret = gts7fe_off_raw(cs35l45);
++	dev_err(cs35l45->dev, "SM-T733 protection fault latched; output disabled (%d)\n", ret);
++}
++
++static int gts7fe_check_tuning(struct cs35l45_private *cs35l45)
++{
++	unsigned int value;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(gts7fe_tuning); i++) {
++		const struct gts7fe_tuning_field *f = &gts7fe_tuning[i];
++
++		ret = regmap_read_bypassed(cs35l45->regmap, f->reg, &value);
++		if (ret)
++			return ret;
++		if ((value & f->mask) != f->value) {
++			dev_err(cs35l45->dev, "SM-T733 tuning readback mismatch reg %x mask %x\n", f->reg, f->mask);
++			return -EIO;
++		}
++	}
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_BLOCK_ENABLES2, &value);
++	if (ret)
++		return ret;
++	if ((value & (CS35L45_GTS7FE_BBPE_EN_MASK | CS35L45_GTS7FE_SYNC_EN_MASK)) !=
++	    CS35L45_GTS7FE_BBPE_EN_MASK)
++		return -EIO;
++	return 0;
++}
++
++int cs35l45_gts7fe_tune(struct cs35l45_private *cs35l45)
++{
++	int i, ret;
++
++	cs35l45->gts7fe_tuned = false;
++	ret = cs35l45_gts7fe_off(cs35l45);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(gts7fe_tuning); i++) {
++		const struct gts7fe_tuning_field *f = &gts7fe_tuning[i];
++
++		ret = regmap_update_bits(cs35l45->regmap, f->reg, f->mask, f->value);
++		if (ret)
++			return ret;
++	}
++	/* Samsung apply_of_data() latches the Class-H overboost fields. */
++	ret = regmap_set_bits(cs35l45->regmap, GTS7FE_CLASSH_LATCH_REG,
++			      GTS7FE_CLASSH_LATCH_MASK);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(cs35l45->regmap, GTS7FE_CLASSH_LATCH_REG,
++				GTS7FE_CLASSH_LATCH_MASK);
++	if (ret)
++		return ret;
++	/* Stock s7fe-audio-up route: BBPE on, inter-amp SYNC off. */
++	ret = regmap_update_bits(cs35l45->regmap, CS35L45_BLOCK_ENABLES2,
++		CS35L45_GTS7FE_BBPE_EN_MASK | CS35L45_GTS7FE_SYNC_EN_MASK,
++		CS35L45_GTS7FE_BBPE_EN_MASK);
++	if (ret)
++		return ret;
++	ret = gts7fe_check_tuning(cs35l45);
++	if (!ret)
++		cs35l45->gts7fe_tuned = true;
++	return ret;
++}
++
++static int gts7fe_check_file(struct device *dev, const char *name, const u8 *want)
++{
++	const struct firmware *fw;
++	u8 digest[SHA256_DIGEST_SIZE];
++	int ret;
++
++	ret = request_firmware(&fw, name, dev);
++	if (ret)
++		return ret;
++	sha256(fw->data, fw->size, digest);
++	ret = memcmp(digest, want, sizeof(digest)) ? -EBADMSG : 0;
++	release_firmware(fw);
++	return ret;
++}
++
++int cs35l45_gts7fe_firmware_check(struct cs35l45_private *cs35l45)
++{
++	static const u8 wmfw_sha[] = {
++		0x20,0xa7,0x46,0x25,0xb0,0x8a,0xc2,0x7a,0x69,0x33,0x92,0x48,0xab,0xca,0xe5,0x0a,
++		0x86,0x6a,0x95,0xf1,0x84,0x06,0x4a,0x6b,0xf8,0x72,0x45,0x5c,0x78,0xa3,0x90,0x7a };
++
++	int ret;
++
++	cs35l45->gts7fe_fw_verified = false;
++	if (cs35l45->dsp.fw != 9)
++		return -EPERM;
++	/* Pin the legacy filenames whose exact bytes are checked below. */
++	cs35l45->dsp.system_name = NULL;
++	cs35l45->dsp.fwf_name = "dsp1";
++	ret = gts7fe_check_file(cs35l45->dev, "cs35l45-dsp1-spk-prot.wmfw", wmfw_sha);
++	if (ret)
++		return ret;
++	ret = gts7fe_check_file(cs35l45->dev, "cs35l45-dsp1-spk-prot.bin", gts7fe_coeff_sha);
++	if (!ret)
++		cs35l45->gts7fe_fw_verified = true;
++	return ret;
++}
++
++static int gts7fe_load_cal(struct cs35l45_private *cs35l45)
++{
++	const struct firmware *fw;
++	const char *name;
++	unsigned int id;
++	u32 rdc, ambient;
++	int ret;
++
++	if (cs35l45->i2c_addr == 0x30)
++		name = "cirrus/gts7fewifi/left-calibration.bin";
++	else if (cs35l45->i2c_addr == 0x31)
++		name = "cirrus/gts7fewifi/right-calibration.bin";
++	else
++		return -ENODEV;
++	ret = request_firmware(&fw, name, cs35l45->dev);
++	if (ret)
++		return ret;
++	ret = -EBADMSG;
++	if (fw->size != 28 || memcmp(fw->data, "GT7C", 4) ||
++	    get_unaligned_be16(fw->data + 4) != 1 ||
++	    get_unaligned_be16(fw->data + 6) != cs35l45->i2c_addr ||
++	    get_unaligned_be32(fw->data + 8) != 0x35a460 ||
++	    get_unaligned_be32(fw->data + 12) != 0x4fa00 ||
++	    (crc32_le(~0U, fw->data, 24) ^ ~0U) != get_unaligned_be32(fw->data + 24))
++		goto out;
++	rdc = get_unaligned_be32(fw->data + 16);
++	ambient = get_unaligned_be32(fw->data + 20);
++	if (!rdc || rdc >= 0x1000000 || rdc == 8580 || ambient >= 0x1000000)
++		goto out;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_DEVID, &id);
++	if (ret)
++		goto out;
++	if (id != 0x35a460) {
++		ret = -ENODEV;
++		goto out;
++	}
++	cs35l45->gts7fe_rdc = rdc;
++	cs35l45->gts7fe_ambient = ambient;
++	ret = 0;
++out:
++	release_firmware(fw);
++	return ret;
++}
++
++/* Resolve each word through the verified firmware's algorithm/control metadata.
++ * Raw word access avoids accepting a coefficient cache as hardware readback.
++ */
++static int gts7fe_word_locked(struct cs35l45_private *cs35l45, const char *name,
++		       unsigned int alg, u32 *value, bool write)
++{
++	struct cs_dsp *dsp = &cs35l45->dsp.cs_dsp;
++	struct cs_dsp_coeff_ctl *ctl;
++	__be32 raw = cpu_to_be32(*value);
++	int ret;
++
++	lockdep_assert_held(&dsp->pwr_lock);
++	ctl = cs_dsp_get_ctl(dsp, name, WMFW_ADSP2_XM, alg);
++	if (!ctl || !ctl->enabled || ctl->len != 4)
++		return -ENOENT;
++	if (dsp->hibernating)
++		return -EBUSY;
++	if (write) {
++		if (ctl->flags && !(ctl->flags & WMFW_CTL_FLAG_WRITEABLE))
++			return -EPERM;
++		/* Samsung writes volatile VIMON state after firmware load, before core start. */
++		if (!(ctl->flags & WMFW_CTL_FLAG_VOLATILE)) {
++			ret = cs_dsp_coeff_write_ctrl(ctl, 0, &raw, sizeof(raw));
++			if (ret < 0)
++				return ret;
++		} else {
++			if (!dsp->booted)
++				return -EBUSY;
++			return cs_dsp_write_data_word(dsp, WMFW_ADSP2_XM,
++				ctl->alg_region.base + ctl->offset, *value);
++		}
++		if (!dsp->running)
++			return 0; /* cache is synchronized by cs_dsp_run() */
++		/* Force a hardware write even when the coefficient cache is unchanged. */
++		return cs_dsp_write_data_word(dsp, WMFW_ADSP2_XM,
++					     ctl->alg_region.base + ctl->offset, *value);
++	}
++	return cs_dsp_read_data_word(dsp, WMFW_ADSP2_XM,
++				     ctl->alg_region.base + ctl->offset, value);
++}
++
++static int gts7fe_word(struct cs35l45_private *cs35l45, const char *name,
++		       unsigned int alg, u32 *value, bool write)
++{
++	guard(mutex)(&cs35l45->dsp.cs_dsp.pwr_lock);
++	return gts7fe_word_locked(cs35l45, name, alg, value, write);
++}
++
++static int gts7fe_apply_cal_locked(struct cs35l45_private *cs35l45)
++{
++	u32 value;
++	int ret;
++
++	cs35l45->gts7fe_cal_valid = false;
++	if (!cs35l45->gts7fe_fw_verified || READ_ONCE(cs35l45->gts7fe_fault))
++		return -EPERM;
++	ret = gts7fe_load_cal(cs35l45);
++	if (ret)
++		return ret;
++	value = cs35l45->gts7fe_rdc;
++	ret = gts7fe_word_locked(cs35l45, "CAL_R", GTS7FE_CSPL, &value, true);
++	if (ret)
++		return ret;
++	value = cs35l45->gts7fe_ambient;
++	ret = gts7fe_word_locked(cs35l45, "CAL_AMBIENT", GTS7FE_CSPL, &value, true);
++	if (ret)
++		return ret;
++	value = 1;
++	ret = gts7fe_word_locked(cs35l45, "CAL_STATUS", GTS7FE_CSPL, &value, true);
++	if (ret)
++		return ret;
++	value = 1 + cs35l45->gts7fe_rdc;
++	ret = gts7fe_word_locked(cs35l45, "CAL_CHECKSUM", GTS7FE_CSPL, &value, true);
++	if (ret)
++		return ret;
++	/* Stock board does not request VIMON calibration. Never invent VSC/ISC. */
++	{
++		value = 1; /* CIRRUS_CAL_VIMON_STATUS_INVALID, matching downstream */
++		ret = gts7fe_word_locked(cs35l45, "VIMON_CAL_STATE", GTS7FE_VIMON, &value, true);
++		if (ret)
++			return ret;
++	}
++	value = 0; /* Samsung cs35l45_preload_entries */
++	return gts7fe_word_locked(cs35l45, "EFFICIENCY_ENABLE", GTS7FE_EFFICIENCY, &value, true);
++}
++
++int cs35l45_gts7fe_apply_cal(struct cs35l45_private *cs35l45)
++{
++	guard(mutex)(&cs35l45->dsp.cs_dsp.pwr_lock);
++	return gts7fe_apply_cal_locked(cs35l45);
++}
++
++/* cs_dsp_load_coeff() mapping, restricted to this exact Samsung file.
++ * Compare packed bytes directly, avoiding any guessed packed/unpacked conversion.
++ * Called under pwr_lock after boot_work, before firmware core start.
++ */
++static int gts7fe_coefficients_locked(struct cs35l45_private *cs35l45, bool reload)
++{
++	struct cs_dsp *dsp = &cs35l45->dsp.cs_dsp;
++	struct cs_dsp_coeff_ctl *ctl;
++	const struct firmware *fw;
++	u8 *actual;
++	u8 digest[SHA256_DIGEST_SIZE];
++	u32 pos, n, alg, reg, offset, type, expected_type, expected_offset, expected_len;
++	int ret, count = 0;
++
++	lockdep_assert_held(&dsp->pwr_lock);
++	WRITE_ONCE(cs35l45->gts7fe_coeff_valid, false);
++	ctl = cs_dsp_get_ctl(dsp, "CSPL_CONFIG", WMFW_ADSP2_YM, GTS7FE_CSPL);
++	if (!dsp->booted || (reload ? !dsp->running : dsp->running) ||
++	    !ctl || !ctl->enabled ||
++	    ctl->offset != 102 || ctl->len != 7592)
++		return -EPERM;
++	ret = request_firmware(&fw, "cs35l45-dsp1-spk-prot.bin", cs35l45->dev);
++	if (ret)
++		return ret;
++	actual = kmalloc(3648, GFP_KERNEL);
++	if (!actual) {
++		ret = -ENOMEM;
++		goto release;
++	}
++	ret = -EBADMSG;
++	if (fw->size != 4700 || memcmp(fw->data, "WMDR", 4))
++		goto out;
++	sha256(fw->data, fw->size, digest);
++	if (memcmp(digest, gts7fe_coeff_sha, sizeof(digest)))
++		goto out;
++	pos = get_unaligned_le32(fw->data + 4);
++	while (pos < fw->size) {
++		if (fw->size - pos < 20)
++			goto out;
++		offset = get_unaligned_le16(fw->data + pos);
++		type = get_unaligned_le16(fw->data + pos + 2);
++		alg = get_unaligned_le32(fw->data + pos + 4);
++		n = get_unaligned_le32(fw->data + pos + 16);
++		if (n > fw->size - pos - 20)
++			goto out;
++		if (alg == GTS7FE_CSPL) {
++			switch (count) {
++			case 0: expected_type = WMFW_ADSP2_YM; expected_offset = 0x198; expected_len = 12; break;
++			case 1: expected_type = WMFW_HALO_YM_PACKED; expected_offset = 0x13c; expected_len = 3648; break;
++			case 2: expected_type = WMFW_ADSP2_YM; expected_offset = 0x14a4; expected_len = 4; break;
++			default: goto out;
++			}
++			if (type != expected_type || offset != expected_offset || n != expected_len)
++				goto out;
++			if (type == WMFW_ADSP2_YM)
++				reg = CS35L45_DSP1_YMEM_UNPACK24_0 + ctl->alg_region.base * 4 + offset;
++			else
++				reg = ((CS35L45_DSP1_YMEM_PACK_0 + ctl->alg_region.base * 3) & ~3U) + offset;
++			if (reload) {
++				ret = regmap_raw_write(cs35l45->regmap, reg, fw->data + pos + 20, n);
++				if (ret)
++					goto out;
++			}
++			ret = regmap_raw_read(cs35l45->regmap, reg, actual, n);
++			if (ret)
++				goto out;
++			if (memcmp(actual, fw->data + pos + 20, n)) {
++				dev_err(cs35l45->dev, "SM-T733 coefficient pre-start mismatch type %x offset %x\n", type, offset);
++				ret = -EBADMSG;
++				goto out;
++			}
++			count++;
++		}
++		pos += ALIGN(20 + n, 4);
++		ret = -EBADMSG;
++	}
++	if (count == 3 && pos == fw->size) {
++		WRITE_ONCE(cs35l45->gts7fe_coeff_valid, true);
++		if (reload)
++			dev_info(cs35l45->dev, "SM-T733 Samsung playback coefficients reloaded/readback verified after STOP\n");
++		else
++			dev_info(cs35l45->dev, "SM-T733 all Samsung coefficient blocks verified before core start\n");
++		ret = 0;
++	}
++out:
++	kfree(actual);
++release:
++	release_firmware(fw);
++	return ret;
++}
++
++int cs35l45_gts7fe_pre_run(struct wm_adsp *dsp)
++{
++	struct cs35l45_private *cs35l45 = container_of(dsp, struct cs35l45_private, dsp);
++	int ret;
++
++	/* cs_dsp_run() holds this lock after boot_work has completed. */
++	lockdep_assert_held(&dsp->cs_dsp.pwr_lock);
++	ret = gts7fe_coefficients_locked(cs35l45, false);
++	if (ret)
++		return ret;
++	return gts7fe_apply_cal_locked(cs35l45);
++}
++
++/* Stock cirrus_cal_load_config(playback_config) runs after STOP_PRE_REINIT. */
++int cs35l45_gts7fe_reload_coefficients(struct cs35l45_private *cs35l45)
++{
++	unsigned int value;
++	int ret;
++
++	WRITE_ONCE(cs35l45->gts7fe_coeff_valid, false);
++	if (!cs35l45->gts7fe_fw_verified || READ_ONCE(cs35l45->gts7fe_fault))
++		return -EPERM;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_GLOBAL_ENABLES, &value);
++	if (ret || value)
++		return ret ? ret : -EPERM;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_BLOCK_ENABLES, &value);
++	if (ret || (value & CS35L45_AMP_EN_MASK))
++		return ret ? ret : -EPERM;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_DSP_MBOX_2, &value);
++	if (ret || value != CSPL_MBOX_STS_RDY_FOR_REINIT)
++		return ret ? ret : -EPERM;
++	guard(mutex)(&cs35l45->dsp.cs_dsp.pwr_lock);
++	return gts7fe_coefficients_locked(cs35l45, true);
++}
++
++static int gts7fe_expect(struct cs35l45_private *cs35l45, const char *name,
++			unsigned int alg, u32 expected)
++{
++	u32 value = 0;
++	int ret = gts7fe_word(cs35l45, name, alg, &value, false);
++
++	if (ret)
++		return ret;
++	if (value != expected) {
++		dev_err(cs35l45->dev, "SM-T733 protection readback mismatch: %s\n", name);
++		return -EIO;
++	}
++	return 0;
++}
++
++int cs35l45_gts7fe_check_cal(struct cs35l45_private *cs35l45)
++{
++	u32 selected = 0;
++	int ret;
++
++	if (!cs35l45->gts7fe_fw_verified || !READ_ONCE(cs35l45->gts7fe_coeff_valid) ||
++	    !cs35l45->gts7fe_tuned ||
++	    !cs35l45->dsp.cs_dsp.running || READ_ONCE(cs35l45->gts7fe_fault) ||
++	    cs35l45->dsp.fw != 9 || cs35l45->dsp.cs_dsp.fw_id != 0x4fa00 ||
++	    cs35l45->dsp.cs_dsp.fw_id_version != 0x3700 ||
++	    cs35l45->dsp.cs_dsp.fw_vendor_id != 2)
++		return -EPERM;
++#define EXPECT(name, alg, value) do { \
++	ret = gts7fe_expect(cs35l45, name, alg, value); \
++	if (ret) return ret; \
++} while (0)
++	EXPECT("CAL_R", GTS7FE_CSPL, cs35l45->gts7fe_rdc);
++	EXPECT("CAL_AMBIENT", GTS7FE_CSPL, cs35l45->gts7fe_ambient);
++	EXPECT("CAL_STATUS", GTS7FE_CSPL, 1);
++	EXPECT("CAL_CHECKSUM", GTS7FE_CSPL, 1 + cs35l45->gts7fe_rdc);
++	/*
++	 * Samsung stock cirrus-cal never reads CAL_R_SELECTED; it accepts the
++	 * applied calibration when CSPL_STATE is not ERROR after REINIT. The DSP
++	 * only selects a resistance once it processes audio, so after the muted
++	 * prepare (which ends in PAUSE) it reads 0. Accept 0 ("not selected yet")
++	 * or exactly the calibrated value; any other value is a fault.
++	 */
++	ret = gts7fe_word(cs35l45, "CAL_R_SELECTED", GTS7FE_CSPL, &selected, false);
++	if (ret)
++		return ret;
++	if (selected && selected != cs35l45->gts7fe_rdc) {
++		dev_err(cs35l45->dev, "SM-T733 protection readback mismatch: CAL_R_SELECTED\n");
++		return -EIO;
++	}
++	if (!selected)
++		dev_info(cs35l45->dev, "SM-T733 CAL_R_SELECTED not selected yet (0); verify on a running zero-sample stream\n");
++	EXPECT("CSPL_STATE", GTS7FE_CSPL, 0);
++	EXPECT("CSPL_ERRORNO", GTS7FE_CSPL, 0);
++	EXPECT("CSPL_ENABLE", GTS7FE_CSPL, 1);
++	EXPECT("VIMON_CAL_STATE", GTS7FE_VIMON, 1);
++	EXPECT("EFFICIENCY_ENABLE", GTS7FE_EFFICIENCY, 0);
++#undef EXPECT
++	return gts7fe_check_tuning(cs35l45);
++}
++
++int cs35l45_gts7fe_on(struct cs35l45_private *cs35l45)
++{
++	unsigned int value, expected, mask;
++	int ret;
++
++	guard(mutex)(&cs35l45->gts7fe_lock);
++	if (!READ_ONCE(cs35l45->gts7fe_cal_valid)) {
++		ret = -EPERM;
++		goto fail;
++	}
++	ret = cs35l45_gts7fe_check_cal(cs35l45);
++	if (ret)
++		goto fail;
++	/* Never allow raw ASP to bypass the protection DSP. */
++#define MUX(reg, src) do { \
++	ret = regmap_read_bypassed(cs35l45->regmap, reg, &value); \
++	if (ret) goto fail; \
++	if ((value & CS35L45_PCM_SRC_MASK) != src) { ret = -EPERM; goto fail; } \
++} while (0)
++	MUX(CS35L45_DACPCM1_INPUT, CS35L45_PCM_SRC_DSP_TX1);
++	MUX(CS35L45_DSP1RX1_INPUT, CS35L45_PCM_SRC_ASP_RX1);
++	MUX(CS35L45_DSP1RX2_INPUT, CS35L45_PCM_SRC_ASP_RX1);
++	MUX(CS35L45_DSP1RX3_INPUT, CS35L45_PCM_SRC_VMON);
++	MUX(CS35L45_DSP1RX4_INPUT, CS35L45_PCM_SRC_IMON);
++	MUX(CS35L45_DSP1RX5_INPUT, CS35L45_PCM_SRC_VDD_BATTMON);
++	MUX(CS35L45_DSP1RX6_INPUT, CS35L45_PCM_SRC_VDD_BSTMON);
++	MUX(CS35L45_DSP1RX7_INPUT, CS35L45_PCM_SRC_CLASSH_TGT);
++	MUX(CS35L45_DSP1RX8_INPUT, CS35L45_PCM_SRC_VDD_BATTMON);
++#undef MUX
++	if (cs35l45->amplifier_mode != AMP_MODE_SPK) {
++		ret = -EPERM;
++		goto fail;
++	}
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_AMP_GAIN, &value);
++	if (ret)
++		goto fail;
++	/* Samsung stock 19 dB analog gain; initial test level is digital/quiet. */
++	if ((value & CS35L45_AMP_GAIN_PCM_MASK) != (3 << CS35L45_AMP_GAIN_PCM_SHIFT)) {
++		ret = -EPERM;
++		goto fail;
++	}
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_AMP_PCM_CONTROL, &value);
++	if (ret)
++		goto fail;
++	if (sign_extend32(value & GENMASK(10, 0), 10) > 0) {
++		ret = -EPERM;
++		goto fail;
++	}
++	mask = CS35L45_ASP_WIDTH_RX_MASK | CS35L45_ASP_FMT_MASK |
++		CS35L45_ASP_BCLK_INV_MASK | CS35L45_ASP_FSYNC_INV_MASK;
++	expected = (32 << CS35L45_ASP_WIDTH_RX_SHIFT) |
++		(CS35l45_ASP_FMT_DSP_A << CS35L45_ASP_FMT_SHIFT) | CS35L45_ASP_BCLK_INV_MASK;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_ASP_CONTROL2, &value);
++	if (ret)
++		goto fail;
++	if ((value & mask) != expected) {
++		ret = -EINVAL;
++		goto fail;
++	}
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_ASP_DATA_CONTROL5, &value);
++	if (ret)
++		goto fail;
++	if ((value & CS35L45_ASP_WL_MASK) != 16) {
++		ret = -EINVAL;
++		goto fail;
++	}
++	ret = cs35l45_get_clk_freq_id(6144000);
++	if (ret < 0)
++		goto fail;
++	expected = (ret << CS35L45_PLL_REFCLK_FREQ_SHIFT) |
++		CS35L45_PLL_REFCLK_EN_MASK | CS35L45_PLL_REFCLK_SEL_BCLK;
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_REFCLK_INPUT, &value);
++	if (ret)
++		goto fail;
++	mask = CS35L45_PLL_REFCLK_FREQ_MASK | CS35L45_PLL_REFCLK_EN_MASK |
++		CS35L45_PLL_REFCLK_SEL_MASK;
++	if ((value & mask) != expected) {
++		ret = -EINVAL;
++		goto fail;
++	}
++	mask = CS35L45_ASP_RX1_SLOT_MASK | CS35L45_ASP_RX2_SLOT_MASK;
++	expected = cs35l45->i2c_addr == 0x30 ? (1 << CS35L45_ASP_RX2_SLOT_SHIFT) :
++						 (1 << CS35L45_ASP_RX1_SLOT_SHIFT);
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_ASP_FRAME_CONTROL5, &value);
++	if (ret)
++		goto fail;
++	if ((value & mask) != expected || cs35l45->slot_count != 4 || cs35l45->slot_width != 32) {
++		ret = -EINVAL;
++		goto fail;
++	}
++	/* Protection feedback converters must actually be powered before output. */
++	mask = BIT(CS35L45_IMON_EN_SHIFT) | BIT(CS35L45_VMON_EN_SHIFT) |
++		BIT(CS35L45_TEMPMON_EN_SHIFT) | BIT(CS35L45_VDD_BSTMON_EN_SHIFT) |
++		BIT(CS35L45_VDD_BATTMON_EN_SHIFT);
++	ret = regmap_read_bypassed(cs35l45->regmap, CS35L45_BLOCK_ENABLES, &value);
++	if (ret)
++		goto fail;
++	if ((value & mask) != mask) {
++		dev_err(cs35l45->dev, "SM-T733 protection monitor power prerequisite missing\n");
++		ret = -EPERM;
++		goto fail;
++	}
++	/*
++	 * Samsung 5.4 bring-up set "AMP Mute" (AMP_OUTPUT_MUTE bit 0) off before
++	 * output; mainline never touched it. Log it, clear it, and check that
++	 * it is still clear once the amplifier is running.
++	 */
++	ret = regmap_read(cs35l45->regmap, CS35L45_AMP_OUTPUT_MUTE, &value);
++	if (ret)
++		goto fail;
++	ret = regmap_read(cs35l45->regmap, CS35L45_AMP_OUTPUT_DRV, &expected);
++	if (ret)
++		goto fail;
++	dev_info(cs35l45->dev, "SM-T733 AMP_OUTPUT_MUTE=0x%08x AMP_OUTPUT_DRV=0x%08x before output\n",
++		 value, expected);
++	if (value & BIT(0)) {
++		ret = regmap_clear_bits(cs35l45->regmap, CS35L45_AMP_OUTPUT_MUTE, BIT(0));
++		if (ret)
++			goto fail;
++	}
++	ret = regmap_set_bits(cs35l45->regmap, CS35L45_BLOCK_ENABLES, CS35L45_AMP_EN_MASK);
++	if (ret)
++		goto fail;
++	ret = regmap_write(cs35l45->regmap, CS35L45_GLOBAL_ENABLES, CS35L45_GLOBAL_EN_MASK);
++	if (!ret) {
++		if (!regmap_read(cs35l45->regmap, CS35L45_AMP_OUTPUT_MUTE, &value))
++			dev_info(cs35l45->dev, "SM-T733 AMP_OUTPUT_MUTE=0x%08x after output on\n", value);
++		return 0;
++	}
++fail:
++	if (gts7fe_off_raw(cs35l45))
++		dev_err(cs35l45->dev, "SM-T733 output-off register write failed\n");
++	dev_err(cs35l45->dev, "SM-T733 output denied: protection/route prerequisites failed (%d)\n", ret);
++	return ret;
++}
++MODULE_IMPORT_NS("FW_CS_DSP");
+diff --git a/sound/soc/codecs/cs35l45-gts7fe-tuning.h b/sound/soc/codecs/cs35l45-gts7fe-tuning.h
+new file mode 100644
+--- /dev/null
++++ b/sound/soc/codecs/cs35l45-gts7fe-tuning.h
+@@ -0,0 +1,51 @@
++/* Derived from SM-T733 stock live DT and Samsung cs35l45 maps; no device calibration. */
++static const struct gts7fe_tuning_field gts7fe_tuning[] = {
++	{ 0x00003c00, 0x000000ff, 0x0000001e }, /* bst-bpe-inst-thld[0] */
++	{ 0x00003c00, 0x0000ff00, 0x00002800 }, /* bst-bpe-inst-thld[1] */
++	{ 0x00003c00, 0x00ff0000, 0x00460000 }, /* bst-bpe-inst-thld[2] */
++	{ 0x00003c00, 0xff000000, 0x5a000000 }, /* bst-bpe-inst-thld[3] */
++	{ 0x00003c04, 0x0000007f, 0x00000004 }, /* bst-bpe-inst-ilim[1] */
++	{ 0x00003c04, 0x00007f00, 0x00000c00 }, /* bst-bpe-inst-ilim[2] */
++	{ 0x00003c04, 0x007f0000, 0x00140000 }, /* bst-bpe-inst-ilim[3] */
++	{ 0x00003c04, 0x7f000000, 0x3c000000 }, /* bst-bpe-inst-ilim[4] */
++	{ 0x00003c08, 0x0000007f, 0x00000000 }, /* bst-bpe-inst-ss-ilim[1] */
++	{ 0x00003c08, 0x00007f00, 0x00000400 }, /* bst-bpe-inst-ss-ilim[2] */
++	{ 0x00003c08, 0x007f0000, 0x00080000 }, /* bst-bpe-inst-ss-ilim[3] */
++	{ 0x00003c08, 0x7f000000, 0x1c000000 }, /* bst-bpe-inst-ss-ilim[4] */
++	{ 0x00003c0c, 0x00000700, 0x00000300 }, /* bst-bpe-inst-atk-rate[1] */
++	{ 0x00003c0c, 0x00070000, 0x00060000 }, /* bst-bpe-inst-atk-rate[2] */
++	{ 0x00003c0c, 0x07000000, 0x06000000 }, /* bst-bpe-inst-atk-rate[3] */
++	{ 0x00003c10, 0x0000000f, 0x00000002 }, /* bst-bpe-inst-hold-time[0] */
++	{ 0x00003c10, 0x00000f00, 0x00000200 }, /* bst-bpe-inst-hold-time[1] */
++	{ 0x00003c10, 0x000f0000, 0x00020000 }, /* bst-bpe-inst-hold-time[2] */
++	{ 0x00003c10, 0x0f000000, 0x02000000 }, /* bst-bpe-inst-hold-time[3] */
++	{ 0x00003c14, 0x0000001f, 0x00000006 }, /* bst-bpe-inst-rls-rate[0] */
++	{ 0x00003c14, 0x00001f00, 0x00000600 }, /* bst-bpe-inst-rls-rate[1] */
++	{ 0x00003c14, 0x001f0000, 0x00060000 }, /* bst-bpe-inst-rls-rate[2] */
++	{ 0x00003c14, 0x1f000000, 0x06000000 }, /* bst-bpe-inst-rls-rate[3] */
++	{ 0x00003c20, 0x00010000, 0x00000000 }, /* bst-bpe-inst-inf-hold-rls[0] */
++	{ 0x00003c20, 0x00008000, 0x00000000 }, /* bst-bpe-il-lim-mode[1] */
++	{ 0x00003c20, 0x00003000, 0x00000000 }, /* bst-bpe-out-opmode-sel[2] */
++	{ 0x00003c20, 0x00000400, 0x00000400 }, /* bst-bpe-inst-l3-byp[3] */
++	{ 0x00003c20, 0x00000200, 0x00000200 }, /* bst-bpe-inst-l2-byp[4] */
++	{ 0x00003c20, 0x00000100, 0x00000000 }, /* bst-bpe-inst-l1-byp[5] */
++	{ 0x00003c20, 0x00000003, 0x00000000 }, /* bst-bpe-filt-sel[6] */
++	{ 0x00003c24, 0x0000ff00, 0x00000800 }, /* bst-bpe-il-lim-thld-del1[0] */
++	{ 0x00003c24, 0x00ff0000, 0x00000000 }, /* bst-bpe-il-lim-thld-del2[1] */
++	{ 0x00003c24, 0x000000ff, 0x00000034 }, /* bst-bpe-il-lim1-thld[2] */
++	{ 0x00003c28, 0x000000ff, 0x00000002 }, /* bst-bpe-il-lim1-dly[3] */
++	{ 0x00003c28, 0x0000ff00, 0x00000400 }, /* bst-bpe-il-lim2-dly[4] */
++	{ 0x00003c28, 0x007f0000, 0x00000000 }, /* bst-bpe-il-lim-dly-hyst[5] */
++	{ 0x00003c24, 0x1f000000, 0x00000000 }, /* bst-bpe-il-lim-thld-hyst[6] */
++	{ 0x00006400, 0x00c00000, 0x00000000 }, /* hvlv-thld-hys[0] */
++	{ 0x00006400, 0x0000001c, 0x00000004 }, /* hvlv-dly[0] */
++	{ 0x00006408, 0x00001f00, 0x00000500 }, /* ch-ratio[1] */
++	{ 0x00006408, 0x000000ff, 0x00000004 }, /* ch-rel-rate[2] */
++	{ 0x0000640c, 0x00ff0000, 0x00820000 }, /* ch-ovb-thld1[3] */
++	{ 0x0000640c, 0x0000ff00, 0x00002800 }, /* ch-ovb-thlddelta[4] */
++	{ 0x0000640c, 0x000000ff, 0x000000fa }, /* ch-vdd-bst-max[5] */
++	{ 0x00006410, 0x001f0000, 0x00010000 }, /* ch-ovb-ratio[6] */
++	{ 0x00006410, 0x00000fff, 0x0000002d }, /* ch-thld1-offset[7] */
++};
++#define GTS7FE_CLASSH_LATCH_REG 0x00006410
++#define GTS7FE_CLASSH_LATCH_MASK 0x80000000
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -841,6 +841,8 @@
+ 
+ config SND_SOC_CS35L45
+ 	tristate
++	select CRYPTO_LIB_SHA256
++	select CRC32
+ 	select REGMAP_IRQ
+ 	select SND_SOC_WM_ADSP
+ 
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -73,7 +73,7 @@
+ snd-soc-cs35l41-y := cs35l41.o
+ snd-soc-cs35l41-spi-y := cs35l41-spi.o
+ snd-soc-cs35l41-i2c-y := cs35l41-i2c.o
+-snd-soc-cs35l45-y := cs35l45.o cs35l45-tables.o
++snd-soc-cs35l45-y := cs35l45.o cs35l45-tables.o cs35l45-gts7fe.o
+ snd-soc-cs35l45-spi-y := cs35l45-spi.o
+ snd-soc-cs35l45-i2c-y := cs35l45-i2c.o
+ snd-soc-cs35l56-y := cs35l56.o

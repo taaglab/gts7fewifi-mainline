@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Chrome on the S7 FE: Zink/Turnip with the linear-layout fix, full GPU rasterization.
+. /etc/s7fe/app-gpu.env
+exec env -u LD_PRELOAD -u MESA_LOADER_DRIVER_OVERRIDE -u ZINK_DEBUG \
+ /usr/bin/google-chrome-stable --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --use-gl=angle --use-angle=gl \
+ --enable-gpu-rasterization --ignore-gpu-blocklist "$@" 2> "$HOME/s7fe-gpu/chrome-last.log"

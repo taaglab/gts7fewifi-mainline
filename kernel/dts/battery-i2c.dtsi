@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * SM-T733 battery telemetry: QUP0 SE3 I2C (0x98c000), from the saved stock DT
+ * (qupv3_se3_i2c: gpio12/13 qup03, 2 mA, pull-up, 400 kHz). On it sit the
+ * SM5714 MFD: charger 0x49, MUIC 0x25, fuel gauge 0x71.
+ * No child device: the charger keeps running on its hardware defaults and the
+ * fuel gauge is only read from userspace (/usr/local/sbin/gts7fe-powerd).
+ * Never started at boot; gts7fe-battery-bus.service binds it after boot.
+ */
+&qup_i2c3_data_clk {
+    drive-strength = <2>;
+    bias-pull-up;
+};
+
+&i2c3 {
+    clock-frequency = <400000>;
+    samsung,manual-probe;
+    status = "okay";
+};

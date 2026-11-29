@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# GPU video playback on the S7 FE (fixed Turnip). Logs: ~/s7fe-gpu/mpv-last*.log
+. "$HOME/s7fe-gpu/app-env.sh"
+{ echo "started $(date) args: $*"; env | grep -E '^(WAYLAND_DISPLAY|VK_DRIVER_FILES|TU_S7FE|GALLIUM_DRIVER|MESA_LOADER)='; } > "$HOME/s7fe-gpu/mpv-last.log"
+exec mpv --no-config --vo=gpu --gpu-api=opengl --hwdec=no --profile=fast --log-file="$HOME/s7fe-gpu/mpv-last-full.log" "$@" >> "$HOME/s7fe-gpu/mpv-last.log" 2>&1

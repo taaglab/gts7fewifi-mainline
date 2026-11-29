@@ -1,0 +1,179 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Expose the tablet's CPU profiles through GNOME's Power Mode D-Bus API."""
+import json
+import signal
+import time
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+NAME = "org.freedesktop.UPower.PowerProfiles"
+OBJECT = "/org/freedesktop/UPower/PowerProfiles"
+PROFILES = ("power-saver", "balanced", "performance")
+BASELINE = Path("/run/gts7fe-power-profiles/ceilings.json")
+SELECTED = Path("/var/lib/gts7fe-power-profiles/selected")
+LOGIN = "org.freedesktop.login1"
+XML = f"""<node><interface name="{NAME}">
+<property name="ActiveProfile" type="s" access="readwrite"/>
+<property name="Profiles" type="aa{{sv}}" access="read"/>
+<property name="PerformanceDegraded" type="s" access="read"/>
+<property name="PerformanceInhibited" type="s" access="read"/>
+<property name="ActiveProfileHolds" type="aa{{sv}}" access="read"/>
+<property name="Actions" type="as" access="read"/>
+<property name="Version" type="s" access="read"/>
+</interface></node>"""
+
+
+def remember(path, value):
+    temporary = path.with_suffix(".new")
+    temporary.write_text(value)
+    temporary.replace(path)
+
+
+class Profiles:
+    def __init__(self, bus):
+        self.bus = bus
+        self.policies = sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*"))
+        if [p.name for p in self.policies] != ["policy0", "policy4", "policy7"]:
+            raise RuntimeError("Unexpected CPU policies")
+        self.frequencies = {}
+        current = {}
+        for policy in self.policies:
+            if (policy / "scaling_driver").read_text().strip() != "qcom-cpufreq-hw":
+                raise RuntimeError(f"Unexpected CPU driver at {policy}")
+            governors = (policy / "scaling_available_governors").read_text().split()
+            if not {"schedutil", "performance"}.issubset(governors):
+                raise RuntimeError(f"Missing CPU governors at {policy}")
+            self.frequencies[policy.name] = list(map(
+                int, (policy / "scaling_available_frequencies").read_text().split()
+            ))
+            current[policy.name] = int((policy / "scaling_max_freq").read_text())
+        if not BASELINE.exists():
+            remember(BASELINE, json.dumps(current))
+        self.ceilings = json.loads(BASELINE.read_text())
+        self.active = "balanced"
+
+    def apply(self, profile, persist=False):
+        governor = "performance" if profile == "performance" else "schedutil"
+        previous = {}
+        try:
+            for policy in self.policies:
+                cap = self.ceilings[policy.name]
+                if profile == "power-saver":
+                    minimum = int((policy / "scaling_min_freq").read_text())
+                    cap = max(frequency for frequency in self.frequencies[policy.name]
+                              if minimum <= frequency <= min(cap, max(minimum, 1516800)))
+                for path, value in (
+                    (policy / "scaling_max_freq", str(cap)),
+                    (policy / "scaling_governor", governor),
+                ):
+                    old = path.read_text().strip()
+                    if value != old:
+                        path.write_text(value)
+                        previous[path] = old
+                        deadline = time.monotonic() + 0.25
+                        observed = path.read_text().strip()
+                        while observed != value and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                            observed = path.read_text().strip()
+                        if observed != value:
+                            raise OSError(f"{path} reported {observed}, expected {value}")
+            if persist:
+                remember(SELECTED, profile + "\n")
+        except (OSError, ValueError):
+            for path, old in reversed(previous.items()):
+                try:
+                    path.write_text(old)
+                except OSError as error:
+                    print(f"Could not restore {path}: {error}", flush=True)
+            raise
+        self.active = profile
+        print(f"Applied {profile}", flush=True)
+
+    def get(self, connection, sender, path, interface, name):
+        if name == "ActiveProfile":
+            return GLib.Variant("s", self.active)
+        if name == "Profiles":
+            return GLib.Variant("aa{sv}", [
+                {"Profile": GLib.Variant("s", profile),
+                 "Driver": GLib.Variant("s", "s7fe-qcom-cpufreq-hw")}
+                for profile in PROFILES
+            ])
+        if name == "ActiveProfileHolds":
+            return GLib.Variant("aa{sv}", [])
+        if name == "Actions":
+            return GLib.Variant("as", [])
+        return GLib.Variant("s", "0.1" if name == "Version" else "")
+
+    def permitted(self, sender):
+        def call(destination, path, interface, method, args=None):
+            return self.bus.call_sync(destination, path, interface, method, args,
+                                      None, Gio.DBusCallFlags.NONE, 2000, None).unpack()
+
+        uid, = call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus", "GetConnectionUnixUser",
+                    GLib.Variant("(s)", (sender,)))
+        if uid == 0:
+            return True
+        sessions, = call(LOGIN, "/org/freedesktop/login1", f"{LOGIN}.Manager", "ListSessions")
+        for _, user, _, seat, path in sessions:
+            if user == uid and seat == "seat0":
+                properties, = call(LOGIN, path, "org.freedesktop.DBus.Properties", "GetAll",
+                                   GLib.Variant("(s)", (f"{LOGIN}.Session",)))
+                if (properties.get("Class") == "user" and properties.get("Active")
+                        and not properties.get("Remote") and not properties.get("LockedHint")):
+                    return True
+        return False
+
+    def set(self, connection, sender, path, interface, name, value):
+        profile = value.unpack()
+        if name != "ActiveProfile" or profile not in PROFILES:
+            return False
+        try:
+            if not self.permitted(sender):
+                return False
+            self.apply(profile, persist=True)
+            self.bus.emit_signal(None, OBJECT, "org.freedesktop.DBus.Properties",
+                                 "PropertiesChanged", GLib.Variant("(sa{sv}as)", (
+                                     NAME, {"ActiveProfile": GLib.Variant("s", profile)}, [],
+                                 )))
+        except (GLib.Error, OSError, ValueError) as error:
+            print(error, flush=True)
+            return False
+        return True
+
+
+def main():
+    if b"samsung,gts7fewifi" not in Path("/sys/firmware/devicetree/base/compatible").read_bytes().split(b"\0"):
+        raise RuntimeError("This service requires a Galaxy Tab S7 FE Wi-Fi")
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    owner_exists, = bus.call_sync(
+        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "NameHasOwner", GLib.Variant("(s)", (NAME,)), None,
+        Gio.DBusCallFlags.NONE, 2000, None,
+    ).unpack()
+    if owner_exists:
+        raise RuntimeError("Another power-profile service is already running")
+    profiles = Profiles(bus)
+    selected = SELECTED.read_text().strip() if SELECTED.exists() else "balanced"
+    definition = Gio.DBusNodeInfo.new_for_xml(XML)
+    bus.register_object(OBJECT, definition.interfaces[0], None, profiles.get, profiles.set)
+    loop = GLib.MainLoop()
+
+    profiles.apply(selected if selected in PROFILES else "balanced")
+
+    def lost(*_):
+        loop.quit()
+
+    owner = Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+                                           None, lost)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (loop.quit(), False)[1])
+    loop.run()
+    Gio.bus_unown_name(owner)
+    if profiles.active != "balanced":
+        profiles.apply("balanced")
+
+
+if __name__ == "__main__":
+    main()

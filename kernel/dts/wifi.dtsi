@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// wifi1: WCN6750 Wi-Fi via mainline WPSS remoteproc + ath11k_ahb.
+// Reserved memory already matches stock 5.4: wlan_fw 0x80c00000/12M, wpss 0x9ae00000/25M.
+
+// Stock icnss2 "cnss_wlan_en_active": GPIO84 WLAN_EN output-high, 16 mA, pull-up.
+// Applied as the wifi node's default state, i.e. before ath11k boots WPSS.
+&tlmm {
+    wlan_en_active: wlan-en-active-state {
+        pins = "gpio84";
+        function = "gpio";
+        drive-strength = <16>;
+        output-high;
+        bias-pull-up;
+    };
+};
+
+// All six WCN6750 rails were enabled on stock 5.4 (live regulators.txt).
+// Hold them on independently of the Bluetooth power driver so WPSS/WLAN never
+// loses them (e.g. Bluetooth rfkill block) and they are up before WPSS boots.
+&bt_cx { regulator-always-on; regulator-boot-on; };
+&bt_rfa1 { regulator-always-on; regulator-boot-on; };
+&bt_rfa2 { regulator-always-on; regulator-boot-on; };
+&bt_io { regulator-always-on; regulator-boot-on; };
+&bt_ipa { regulator-always-on; regulator-boot-on; };
+&bt_asd { regulator-always-on; regulator-boot-on; };
+
+// Default firmware-name wpss.mdt (+ .b00-.b07): Samsung DYE1 image, matching
+// /usr/lib/firmware on the tablet and the backup byte for byte.
+&remoteproc_wpss {
+    status = "okay";
+};
+
+&wifi {
+    pinctrl-names = "default";
+    pinctrl-0 = <&wlan_en_active>;
+    status = "okay";
+};

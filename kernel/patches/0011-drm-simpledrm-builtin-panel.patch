@@ -1,0 +1,37 @@
+Subject: [PATCH 11/14] drm/sysfb: simpledrm: report a framebuffer with a panel as built-in
+
+Lets compositors apply auto-rotation and touch mapping to the boot loader framebuffer.
+
+---
+diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm.c
+--- a/drivers/gpu/drm/sysfb/simpledrm.c
++++ b/drivers/gpu/drm/sysfb/simpledrm.c
+@@ -624,6 +624,7 @@
+ 	int width, height, stride;
+ 	u16 width_mm = 0, height_mm = 0;
+ 	struct device_node *panel_node;
++	bool builtin_panel = false;
+ 	enum drm_panel_orientation orientation = DRM_MODE_PANEL_ORIENTATION_UNKNOWN;
+ 	const struct drm_format_info *format;
+ 	u64 size;
+@@ -689,6 +690,12 @@
+ 		panel_node = of_parse_phandle(of_node, "panel", 0);
+ 		if (panel_node) {
+ 			/*
++			 * S7 FE: a framebuffer that names a panel scans out a
++			 * built-in display. Report it as DSI so compositors treat it
++			 * as the internal panel (auto-rotation, touch mapping).
++			 */
++			builtin_panel = true;
++			/*
+ 			 * Ignore errors from parsing the physical panel
+ 			 * size. Using the pre-initialized sizes of 0 will
+ 			 * make drm_sysfb_mode() calculate a default physical
+@@ -865,6 +872,7 @@
+ 
+ 	connector = &sdev->connector;
+ 	ret = drm_connector_init(dev, connector, &simpledrm_connector_funcs,
++				 builtin_panel ? DRM_MODE_CONNECTOR_DSI :
+ 				 DRM_MODE_CONNECTOR_Unknown);
+ 	if (ret)
+ 		return ERR_PTR(ret);

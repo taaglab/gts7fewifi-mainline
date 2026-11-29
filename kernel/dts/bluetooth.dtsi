@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+// Hybrid4: SM-T733 Bluetooth is on four-wire QUP0 SE7 (0x99c000, GPIO 28-31).
+// Stock 5.4 DT: hsuart0 (/dev/ttyHS0, used by the working loader) =
+// qcom,qup_uart@99c000; 0x994000 (SE5) is hsuart8 = androidboot.sec_atd.tty
+// (Samsung's two-wire factory AT port), which hybrid1-3 used by mistake.
+// Pin bias copied from the stock active states qupv3_se7_{ctsrx,rts,tx}.
+&qup_uart7_cts {
+    drive-strength = <2>;
+    bias-disable;
+};
+
+&qup_uart7_rts {
+    drive-strength = <2>;
+    bias-pull-down;
+};
+
+&qup_uart7_tx {
+    drive-strength = <2>;
+    bias-pull-up;
+};
+
+&qup_uart7_rx {
+    drive-strength = <2>;
+    bias-disable;
+};
+
+&tlmm {
+    bt_enable_default: bt-enable-state {
+        pins = "gpio85";
+        function = "gpio";
+        drive-strength = <2>;
+        bias-pull-down;
+    };
+};
+
+// Userspace loader owns /dev/ttyHS0; no serdev child.
+&uart7 {
+    status = "okay";
+};
+
+// Use the Samsung regulator assignments and the closest mainline voltage
+// steps to the observed stock votes, within the stock allowed ranges.
+// Hybrid3: use verified final 5.4 S7B/S8B votes, not DT init-voltage.
+&apps_rsc {
+    regulators-0 {
+        bt_cx: smps7 {
+            regulator-min-microvolt = <824000>;
+            regulator-max-microvolt = <824000>;
+        };
+
+        bt_rfa1: smps1 {
+            regulator-min-microvolt = <1872000>;
+            regulator-max-microvolt = <1872000>;
+        };
+
+        bt_rfa2: smps8 {
+            regulator-initial-mode = <RPMH_REGULATOR_MODE_RET>;
+            regulator-min-microvolt = <1256000>;
+            regulator-max-microvolt = <1256000>;
+        };
+
+        bt_io: ldo19 {
+            regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+            regulator-min-microvolt = <1800000>;
+            regulator-max-microvolt = <1800000>;
+        };
+    };
+
+    regulators-1 {
+        bt_ipa: smps1 {
+            regulator-min-microvolt = <2208000>;
+            regulator-max-microvolt = <2208000>;
+        };
+
+        bt_asd: ldo11 {
+            regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+            regulator-min-microvolt = <2800000>;
+            regulator-max-microvolt = <2800000>;
+        };
+    };
+};
+
+// The UART child cannot enumerate while QUP wrapper 0 is disabled.
+&qupv3_id_0 {
+    status = "okay";
+};
+
+// The GENI UART driver uses the numbered serial alias as its port index.
+/ {
+    aliases {
+        serial0 = &uart7;
+    };
+};
+
+/ {
+    s7fe_btpower: bluetooth-power {
+        compatible = "samsung,gts7fewifi-btpower";
+        pinctrl-names = "default";
+        pinctrl-0 = <&bt_enable_default>;
+        enable-gpios = <&tlmm 85 GPIO_ACTIVE_HIGH>;
+        swctrl-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+        vddio-supply = <&bt_io>;
+        vddaon-supply = <&bt_cx>;
+        vddbtcxmx-supply = <&bt_cx>;
+        vddrfacmn-supply = <&bt_cx>;
+        vddrfa0p8-supply = <&bt_cx>;
+        vddrfa1p7-supply = <&bt_rfa1>;
+        vddrfa1p2-supply = <&bt_rfa2>;
+        vddrfa2p2-supply = <&bt_ipa>;
+        vddasd-supply = <&bt_asd>;
+    };
+};
+
+// Translate Samsung qcom,init-mode values through the respective bindings:
+// vendor HPM=4 -> mainline HPM=3 (L19B/L11C), vendor RET=1 -> RET=0 (S8B).

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Schedule late Adreno probe once
+
+[Timer]
+OnActiveSec=8s
+AccuracySec=1s
+Unit=s7fe-diag-adreno.service
+
+[Install]
+WantedBy=multi-user.target

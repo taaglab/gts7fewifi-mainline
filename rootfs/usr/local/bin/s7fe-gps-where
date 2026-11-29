@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""s7fe-gps-where - read the GPS NMEA stream from s7fe-gnssd and print where the tablet is.
+Usage: sudo s7fe-gps-where [SECONDS] [--watch]     (default: stop 10 s after the first good fix, max 180 s)
+Needs root or membership of the socket's group (geoclue)."""
+import socket, sys, time
+
+SOCK = '/run/s7fe-gnss/nmea.sock'
+args = [a for a in sys.argv[1:] if not a.startswith('--')]
+limit = int(args[0]) if args else 180
+watch = '--watch' in sys.argv
+
+
+def coord(v, h):
+    if not v or not h:
+        return None
+    d = int(float(v) / 100)
+    x = d + (float(v) - d * 100) / 60
+    return -x if h in 'SW' else x
+
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(SOCK)
+except OSError as e:
+    sys.exit(f"cannot connect to {SOCK}: {e}  (is s7fe-gnssd running? run with sudo)")
+s.settimeout(1)
+print("connected; the GPS starts when a reader connects (modem start-up takes ~20-40 s the first time)", flush=True)
+t0 = time.time(); buf = b''; first = None; last_print = 0
+gsv = {}; fix = None
+while time.time() - t0 < limit:
+    try:
+        d = s.recv(4096)
+        if not d:
+            sys.exit("s7fe-gnssd closed the connection")
+    except socket.timeout:
+        d = b''
+    buf += d
+    while b'\n' in buf:
+        line, buf = buf.split(b'\n', 1)
+        f = line.decode('ascii', 'replace').strip().split('*')[0].split(',')
+        if len(f) < 2 or len(f[0]) < 6:
+            continue
+        typ = f[0][3:6]
+        if typ == 'GSV' and len(f) > 3:
+            gsv[f[0][1:3]] = f[3]
+        elif typ == 'GGA' and len(f) > 9:
+            q = f[6] or '0'
+            if q != '0':
+                la, lo = coord(f[2], f[3]), coord(f[4], f[5])
+                if la is not None and lo is not None:
+                    fix = (la, lo, f[7], f[8], f[9])
+                    if first is None:
+                        first = time.time() - t0
+                        print(f"*** first fix after {first:.0f} s", flush=True)
+            else:
+                fix = None
+    now = time.time()
+    if now - last_print >= 5:
+        last_print = now
+        inview = ', '.join(f"{k}:{v}" for k, v in sorted(gsv.items()))
+        if fix:
+            la, lo, n, hdop, alt = fix
+            print(f"[{now - t0:4.0f}s] {la:.6f}, {lo:.6f}  ({n} satellites used, HDOP {hdop}, altitude {alt} m)  "
+                  f"https://www.openstreetmap.org/?mlat={la:.6f}&mlon={lo:.6f}#map=18/{la:.6f}/{lo:.6f}", flush=True)
+        else:
+            print(f"[{now - t0:4.0f}s] no fix yet; satellites in view {inview or '-'}", flush=True)
+    if first is not None and not watch and now - t0 > first + 10:
+        break
+if first is None:
+    print("no fix within the time limit (try near a window or outdoors)")

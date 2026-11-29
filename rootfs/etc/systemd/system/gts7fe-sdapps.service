@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733: bind-mount programs from the microSD
+ConditionKernelVersion=>=7
+Requires=gts7fe-sdcard.service
+After=gts7fe-sdcard.service
+Before=s7fe-diag-native-gnome.service user@@GTS7FE_UID@.service gts7fe-smaps-gps.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/gts7fe-sdapps start
+ExecStop=/usr/local/libexec/gts7fe-sdapps stop
+
+[Install]
+WantedBy=multi-user.target

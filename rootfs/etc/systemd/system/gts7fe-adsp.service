@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733 ADSP (sensor core, later audio) on mainline remoteproc
+ConditionKernelVersion=>=7
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The early auto-boot fails on purpose (firmware lives on Debian's root, not in the initramfs).
+ExecStart=/bin/sh -c 'r=$(grep -lx adsp /sys/class/remoteproc/*/name | head -1); r=$${r%%/name}; [ -n "$r" ] || exit 1; [ "$(cat $r/state)" = running ] || echo start > $r/state; for i in $(seq 1 20); do [ -c /dev/fastrpc-adsp ] && exit 0; sleep 0.5; done; exit 1'
+ExecStop=/bin/sh -c 'r=$(grep -lx adsp /sys/class/remoteproc/*/name | head -1); r=$${r%%/name}; [ "$(cat $r/state)" = running ] && echo stop > $r/state || true'
+
+[Install]
+WantedBy=multi-user.target

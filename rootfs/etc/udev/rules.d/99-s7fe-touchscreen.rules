@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# SM-T733 Himax touchscreen: the downstream driver also advertises an absolute
+# mouse. Mutter 48 chooses POINTER before TOUCH, so that extra tag prevents its
+# automatic monitor rotation mapping. Keep touchscreen and hardware key events;
+# Mutter chooses TOUCH before KEYBOARD once the mouse tag is removed.
+# libinput 1.28 ORs tags from the event node and its immediate inputN parent,
+# so correct both records. Do not alter the separate sec_touchpad or S Pen.
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="input[0-9]*", ATTR{name}=="sec_touchscreen", ENV{ID_INPUT_MOUSE}="", ENV{ID_INPUT_TOUCHSCREEN}="1"
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event[0-9]*", ATTRS{name}=="sec_touchscreen", ENV{ID_INPUT_MOUSE}="", ENV{ID_INPUT_TOUCHSCREEN}="1"

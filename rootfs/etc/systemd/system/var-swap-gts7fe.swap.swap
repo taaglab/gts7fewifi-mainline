@@ -1,0 +1,11 @@
+[Unit]
+Description=SM-T733: 6 GiB overflow swap file
+ConditionPathExists=/proc/swaps
+ConditionPathExists=/var/swap/gts7fe.swap
+
+[Swap]
+What=/var/swap/gts7fe.swap
+Priority=10
+
+[Install]
+WantedBy=swap.target

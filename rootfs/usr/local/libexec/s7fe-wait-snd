@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+case $(uname -r) in
+ 7.*) card=SamsungGalaxyTa ;;
+ *) exec /usr/local/libexec/s7fe-wait-snd.before-mainline ;;
+esac
+i=0
+while [ "$i" -lt 100 ]; do
+ n=$(awk -v n="$card" '$0 ~ n && /\[/ {print $1; exit}' /proc/asound/cards)
+ if [ -n "$n" ] && [ -r "/dev/snd/controlC$n" ] && [ -w "/dev/snd/controlC$n" ] && systemctl -q is-active gts7fe-audio-mic.service; then exit 0; fi
+ sleep 0.2; i=$((i+1))
+done
+logger -t gts7fe-wait-snd 'mainline microphone/card permission readiness timed out'
+exit 0

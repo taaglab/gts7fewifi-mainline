@@ -1,0 +1,19 @@
+Subject: [PATCH 13/14] DIAGNOSTIC: log GPU cooling registration
+
+Debug prints only. Candidate to drop.
+
+---
+diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -189,7 +189,10 @@
+ 
+ 	devfreq_suspend_device(df->devfreq);
+ 
++	dev_info(&gpu->pdev->dev, "Entering GPU devfreq cooling registration\n");
+ 	gpu->cooling = of_devfreq_cooling_register(gpu->pdev->dev.of_node, df->devfreq);
++	dev_info(&gpu->pdev->dev, "GPU devfreq cooling registration returned %ld\n",
++		 IS_ERR(gpu->cooling) ? PTR_ERR(gpu->cooling) : 0L);
+ 	if (IS_ERR(gpu->cooling)) {
+ 		DRM_DEV_ERROR(&gpu->pdev->dev,
+ 				"Couldn't register GPU cooling device\n");

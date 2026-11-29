@@ -1,0 +1,1103 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""SCAM 2 - the Tab S7 FE camera app on the mainline kernel (libcamera).
+
+  scam              open the app
+  scam --selftest   take a full-resolution photo with each camera, no window
+
+Pictures come from libcamera's software ISP (GPU debayer, colour tuning from
+/etc/libcamera/ipa/simple/{imx355,gc5035}.yaml). Photos: ~/Pictures/SCAM (JPEG).
+Videos: ~/Videos/SCAM (H.264 + AAC MP4, sound from the default microphone).
+
+All camera work runs on a worker thread; pixel work is in libscam2.so (C), so the
+interface thread only puts ready, screen-sized pictures on screen.
+
+Keys: Space shutter, C switch camera, V photo/video, G grid, +/- zoom.
+"""
+import collections
+import fcntl
+import glob
+import ctypes
+import json
+import mmap
+import os
+import queue
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+APP_ID = "org.s7fe.Scam"
+VERSION = "2.2"
+CAMS = {"rear": "camera@1a", "front": "camera@37"}       # libcamera ids end with these DT nodes
+NAMES = {"rear": "Rear", "front": "Front"}
+VIDEO_SIZES = {"1080p": (1920, 1080), "720p": (1280, 720)}
+HELPER = os.environ.get("SCAM_HELPER", "/usr/local/lib/s7fe-camera/libscam2.so")
+DISPLAY_MAX = (1280, 960)       # the preview is scaled to fit this before it reaches GTK
+DISPLAY_FPS = 20
+SETTLE_MIN, SETTLE_MAX = 10, 150
+LENS_ADDR, LENS_MAX = 0x0C, 1023            # rear DW9808 voice-coil driver on CCI1 master 1
+LENS_DEFAULT = 120                           # rest end of the travel ~ far focus
+AF_COARSE = list(range(0, 721, 48))          # lens positions for the first pass
+AF_SETTLE = 2                                # frames to wait after each lens move
+ADJUST = (("Saturation", 0.0, 2.0, 1.0), ("Contrast", 0.0, 2.0, 1.0), ("Gamma", 1.0, 4.0, 2.2))
+
+
+# ----------------------------------------------------------------------------- files
+
+def _user_dir(kind, fallback):
+    d = None
+    try:
+        from gi.repository import GLib
+        d = GLib.get_user_special_dir(kind(GLib))
+    except Exception:
+        pass
+    d = os.path.join(d or os.path.expanduser(fallback), "SCAM")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def photo_dir():
+    return _user_dir(lambda G: G.UserDirectory.DIRECTORY_PICTURES, "~/Pictures")
+
+
+def video_dir():
+    return _user_dir(lambda G: G.UserDirectory.DIRECTORY_VIDEOS, "~/Videos")
+
+
+def new_path(d, ext):
+    base = os.path.join(d, time.strftime("SCAM_%Y%m%d_%H%M%S"))
+    p, n = base + ext, 1
+    while os.path.exists(p):
+        n += 1
+        p = f"{base}_{n}{ext}"
+    return p
+
+
+# ----------------------------------------------------------------------------- native helpers
+
+class Helper:
+    def __init__(self, path=HELPER):
+        L = ctypes.CDLL(path)
+        L.scam_scale_rgbx.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 7 + [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        L.scam_pack_rgbx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        L.scam_focus_metric.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 7
+        L.scam_focus_metric.restype = ctypes.c_uint64
+        self.L = L
+
+    def focus(self, addr, w, h, stride, roi):
+        return self.L.scam_focus_metric(addr, w, h, stride, *roi)
+
+    def scale(self, addr, w, h, stride, crop, dw, dh):
+        out = bytearray(dw * dh * 4)
+        dst = ctypes.addressof((ctypes.c_char * len(out)).from_buffer(out))
+        self.L.scam_scale_rgbx(addr, w, h, stride, *crop, dst, dw, dh)
+        return out
+
+    def pack(self, addr, w, h, stride):
+        out = bytearray(w * h * 4)
+        self.L.scam_pack_rgbx(addr, w, h, stride, ctypes.addressof((ctypes.c_char * len(out)).from_buffer(out)))
+        return out
+
+
+class Jpeg:
+    """libjpeg-turbo straight from RGBX bytes; cropping (zoom) without a copy."""
+    TJPF_RGBX, TJSAMP_420 = 2, 2
+
+    def __init__(self):
+        L = ctypes.CDLL("libturbojpeg.so.0")
+        L.tjInitCompress.restype = ctypes.c_void_p
+        L.tjCompress2.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte)),
+                                  ctypes.POINTER(ctypes.c_ulong), ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.tjFree.argtypes = [ctypes.c_void_p]
+        L.tjDestroy.argtypes = [ctypes.c_void_p]
+        L.tjGetErrorStr.restype = ctypes.c_char_p
+        self.L = L
+
+    def save(self, buf, w, h, stride, path, quality=95, crop=None):
+        x0, y0, cw, ch = crop or (0, 0, w, h)
+        buf = buf if isinstance(buf, bytearray) else bytearray(buf)
+        base = ctypes.addressof((ctypes.c_char * len(buf)).from_buffer(buf))
+        h_ = self.L.tjInitCompress()
+        out, size = ctypes.POINTER(ctypes.c_ubyte)(), ctypes.c_ulong(0)
+        try:
+            if self.L.tjCompress2(h_, base + y0 * stride + x0 * 4, cw, stride, ch, self.TJPF_RGBX,
+                                  ctypes.byref(out), ctypes.byref(size), self.TJSAMP_420, quality, 0) != 0:
+                raise RuntimeError(self.L.tjGetErrorStr().decode())
+            tmp = path + ".part"
+            with open(tmp, "wb") as f:
+                f.write(ctypes.string_at(out, size.value))
+            os.replace(tmp, path)
+        finally:
+            if out:
+                self.L.tjFree(out)
+            self.L.tjDestroy(h_)
+
+
+def crop_for(w, h, zoom):
+    cw, ch = int(w / zoom) & ~1, int(h / zoom) & ~1
+    return ((w - cw) // 2) & ~1, ((h - ch) // 2) & ~1, cw, ch
+
+
+def fit(cw, ch, box=DISPLAY_MAX):
+    s = min(1.0, box[0] / cw, box[1] / ch)
+    return max(2, int(cw * s) & ~1), max(2, int(ch * s) & ~1)
+
+
+# ----------------------------------------------------------------------------- lens
+
+class Lens:
+    """Rear camera lens: DW9808 voice-coil driver, 10-bit position in registers 0x03/0x04.
+    Powered only while the rear camera streams. /dev/i2c-* for CCI1 is group video
+    (/etc/udev/rules.d/71-s7fe-camera-i2c.rules)."""
+    I2C_SLAVE_FORCE = 0x0706
+
+    def __init__(self):
+        self.fd, self.pos = None, LENS_DEFAULT
+
+    def _open(self):
+        if self.fd is not None:
+            return True
+        for dev in sorted(glob.glob("/sys/bus/i2c/devices/i2c-*")):
+            if "ac4b000.cci" not in os.path.realpath(dev):
+                continue
+            try:
+                fd = os.open("/dev/" + os.path.basename(dev), os.O_RDWR)
+                fcntl.ioctl(fd, self.I2C_SLAVE_FORCE, LENS_ADDR)
+                os.write(fd, bytes([0x00]))
+                if os.read(fd, 1) == b"\xe1":            # DW9808 IC info register
+                    self.fd = fd
+                    return True
+                os.close(fd)
+            except OSError:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+        return False
+
+    def move(self, pos):
+        pos = max(0, min(LENS_MAX, int(pos)))
+        self.pos = pos
+        if not self._open():
+            return False
+        try:
+            os.write(self.fd, bytes([0x03, (pos >> 8) & 3, pos & 0xFF]))
+            return True
+        except OSError:
+            os.close(self.fd)
+            self.fd = None
+            return False
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+# ----------------------------------------------------------------------------- camera
+
+class Camera:
+    """One libcamera camera with a single XBGR8888 stream (bytes R,G,B,X). Use from one
+    thread only. on_frame(view, addr, w, h, stride, metadata): view/addr point into the
+    mapped buffer and are valid only during the call."""
+
+    def __init__(self):
+        import libcamera as lc
+        self.lc = lc
+        self.cm = lc.CameraManager.singleton()
+        self.cam = self.stream = self.alloc = None
+        self.reqs, self.maps, self.ptrs = [], {}, {}
+        self.size, self.stride = (0, 0), 0
+        self.running = False
+        self.values = {}
+        self.on_frame = None
+
+    def find(self, which):
+        for c in self.cm.cameras:
+            if c.id.endswith(CAMS[which]):
+                return c
+        raise RuntimeError(f"{NAMES[which]} camera not found")
+
+    def open(self, which, size=None, still=False):
+        lc = self.lc
+        self.close()
+        cam = self.find(which)
+        cam.acquire()
+        self.cam = cam
+        cfg = cam.generate_configuration([lc.StreamRole.StillCapture if still else lc.StreamRole.Viewfinder])
+        sc = cfg.at(0)
+        sc.pixel_format = lc.PixelFormat("XBGR8888")
+        if size:
+            sc.size = lc.Size(*size)
+        sc.buffer_count = 4
+        if cfg.validate() == lc.CameraConfiguration.Status.Invalid:
+            raise RuntimeError("camera rejected the configuration")
+        cam.configure(cfg)
+        self.size, self.stride, self.stream = (sc.size.width, sc.size.height), sc.stride, sc.stream
+        self.alloc = lc.FrameBufferAllocator(cam)
+        self.alloc.allocate(self.stream)
+        for b in self.alloc.buffers(self.stream):
+            p = b.planes[0]
+            if p.fd not in self.maps:
+                length = max(q.offset + q.length for q in b.planes if q.fd == p.fd)
+                m = mmap.mmap(p.fd, length, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+                self.maps[p.fd] = m
+                self.ptrs[p.fd] = (ctypes.c_char * length).from_buffer(m)
+            r = cam.create_request()
+            r.add_buffer(self.stream, b)
+            self.reqs.append(r)
+        cam.start()
+        self.running = True
+        for r in self.reqs:
+            self._apply(r)
+            cam.queue_request(r)
+
+    def _apply(self, req):
+        for name, v in list(self.values.items()):
+            try:
+                req.set_control(getattr(self.lc.controls, name), float(v))
+            except Exception:
+                pass
+
+    def handle(self):
+        lc = self.lc
+        for req in self.cm.get_ready_requests():
+            if req.status == lc.Request.Status.Complete and self.running:
+                buf = next(iter(req.buffers.values()))
+                if buf.metadata.status == lc.FrameMetadata.Status.Success:
+                    p = buf.planes[0]
+                    n = self.stride * self.size[1]
+                    try:
+                        md = {k.name: v for k, v in req.metadata.items()}
+                    except Exception:
+                        md = {}
+                    if self.on_frame:
+                        addr = ctypes.addressof(self.ptrs[p.fd]) + p.offset
+                        with memoryview(self.maps[p.fd]) as mv, mv[p.offset:p.offset + n] as view:
+                            self.on_frame(view, addr, self.size[0], self.size[1], self.stride, md)
+            if self.running and req.status != lc.Request.Status.Cancelled:
+                req.reuse()
+                self._apply(req)
+                self.cam.queue_request(req)
+
+    def close(self):
+        if self.cam is None:
+            return
+        try:
+            if self.running:
+                self.running = False
+                self.cam.stop()
+            self.cm.get_ready_requests()
+        except Exception:
+            pass
+        self.ptrs = {}
+        for m in self.maps.values():
+            try:
+                m.close()
+            except Exception:
+                pass
+        self.maps, self.reqs = {}, []
+        try:
+            if self.alloc is not None:
+                self.alloc.free(self.stream)
+        except Exception:
+            pass
+        try:
+            self.cam.release()
+        except Exception:
+            pass
+        self.cam = self.alloc = self.stream = None
+
+
+class Worker(threading.Thread):
+    """Owns the Camera. The UI sends commands; the worker posts screen-sized frames,
+    photo buffers and state changes back through post(callback, *args)."""
+
+    def __init__(self, post):
+        super().__init__(daemon=True)
+        self.post = post
+        self.cmds = queue.Queue()
+        self.wake_r, self.wake_w = os.pipe()
+        self.helper = Helper()
+        self.values = {}
+        self.zoom = 1.0
+        self.photo_cb = None
+        self.rec = None
+        self.display_busy = False          # UI has not taken the last preview yet
+        self.last_show = 0.0
+        self.stats = dict(fps=0.0, size=(0, 0), md={}, open=None, lens=LENS_DEFAULT, af=None)
+        self.fps_t = collections.deque(maxlen=30)
+        self.lens = Lens()
+        self.af = None                     # running autofocus search
+        self.which = None
+
+    def send(self, *cmd):
+        self.cmds.put(cmd)
+        os.write(self.wake_w, b"x")
+
+    def set_control(self, name, value):
+        self.values[name] = value
+
+    def run(self):
+        self.cam = Camera()
+        self.cam.values = self.values
+        self.cam.on_frame = self.on_frame
+        efd = self.cam.cm.event_fd
+        while True:
+            r, _, _ = select.select([efd, self.wake_r], [], [], 0.5)
+            if self.wake_r in r:
+                os.read(self.wake_r, 64)
+                while not self.cmds.empty():
+                    cmd = self.cmds.get()
+                    if cmd[0] == "quit":
+                        self.cam.close()
+                        return
+                    self.do(cmd)
+            if efd in r:
+                try:
+                    self.cam.handle()
+                except Exception as e:
+                    self.post("error", f"Camera error: {e}")
+
+    def do(self, cmd):
+        op = cmd[0]
+        if op == "open":
+            _, which, size, still, token = cmd
+            try:
+                self.af = None
+                self.cam.open(which, size, still)
+                self.which = which
+                self.fps_t.clear()
+                self.stats.update(size=self.cam.size, open=which)
+                if which == "rear":
+                    self.lens.move(self.lens.pos)
+                self.post("opened", token, which, self.cam.size)
+            except Exception as e:
+                self.cam.close()
+                self.stats.update(open=None)
+                self.post("open-failed", token, which, str(e))
+        elif op == "close":
+            self.cam.close()
+            self.stats.update(open=None)
+        elif op == "af" and self.which == "rear" and self.cam.running:
+            _, nx, ny = cmd                    # normalised point in the full frame
+            w, h = self.cam.size
+            rw, rh = w // 5, h // 5
+            roi = (int(nx * w - rw / 2), int(ny * h - rh / 2), rw, rh)
+            self.af = dict(roi=roi, todo=list(AF_COARSE), scores=[], wait=AF_SETTLE + 1, phase="coarse",
+                           nx=nx, ny=ny)
+            self.lens.move(self.af["todo"][0])
+            self.stats["af"] = ("hunting", nx, ny)
+        elif op == "mf" and self.which == "rear":
+            self.af = None
+            self.lens.move(cmd[1])
+            self.stats.update(lens=self.lens.pos, af=None)
+
+    def on_frame(self, view, addr, w, h, stride, md):
+        now = time.monotonic()
+        self.fps_t.append(now)
+        t = self.fps_t
+        self.stats["fps"] = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 2 and t[-1] > t[0] else 0.0
+        self.stats["md"] = md
+        if self.af is not None:
+            self.af_step(addr, w, h, stride)
+        if self.photo_cb is not None:
+            cb, self.photo_cb = self.photo_cb, None
+            cb(bytearray(view), w, h, stride)          # full frame copy; saved on another thread
+        if self.rec is not None:
+            self.rec.push(bytes(view) if stride == w * 4 else self.helper.pack(addr, w, h, stride))
+        if self.display_busy or now - self.last_show < 1 / DISPLAY_FPS:
+            return
+        crop = crop_for(w, h, self.zoom)
+        dw, dh = fit(crop[2], crop[3])
+        img = self.helper.scale(addr, w, h, stride, crop, dw, dh)
+        self.display_busy, self.last_show = True, now
+        self.post("frame", img, dw, dh)
+
+
+    def af_step(self, addr, w, h, stride):
+        af = self.af
+        if af["wait"] > 0:
+            af["wait"] -= 1
+            return
+        pos = af["todo"].pop(0)
+        af["scores"].append((self.helper.focus(addr, w, h, stride, af["roi"]), pos))
+        if af["todo"]:
+            self.lens.move(af["todo"][0])
+            af["wait"] = AF_SETTLE
+            return
+        best_score, best = max(af["scores"])
+        if af["phase"] == "coarse":
+            af["contrast"] = best_score > 1.08 * min(s for s, _ in af["scores"])
+            af.update(phase="fine", scores=[(best_score, best)],
+                      todo=[p for p in range(best - 36, best + 37, 12) if p != best and 0 <= p <= LENS_MAX])
+            self.lens.move(af["todo"][0])
+            af["wait"] = AF_SETTLE
+            return
+        ok = af.get("contrast", True)
+        self.lens.move(best)
+        self.af = None
+        self.stats.update(lens=best, af=("locked" if ok else "failed", af["nx"], af["ny"]))
+        self.post("af-done", best, ok)
+
+
+# ----------------------------------------------------------------------------- video
+
+class Recorder:
+    """Packed RGBX frames into ffmpeg: H.264 (libx264) + AAC from the default microphone.
+    Wall-clock timestamps keep sound and picture together."""
+
+    def __init__(self, path, w, h, audio=True):
+        self.path, self.w, self.h = path, w, h
+        self.q = collections.deque()
+        self.cv = threading.Condition()
+        self.frames = self.dropped = 0
+        self.t0 = time.monotonic()
+        logdir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "scam")
+        os.makedirs(logdir, exist_ok=True)
+        self.log = open(os.path.join(logdir, "ffmpeg.log"), "wb")
+        env = dict(os.environ)
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        self.audio = audio and os.path.exists(os.path.join(env["XDG_RUNTIME_DIR"], "pulse", "native"))
+        args = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
+                "-thread_queue_size", "64", "-use_wallclock_as_timestamps", "1",
+                "-f", "rawvideo", "-pix_fmt", "rgb0", "-s", f"{w}x{h}", "-i", "pipe:0"]
+        if self.audio:
+            args += ["-thread_queue_size", "1024", "-f", "pulse", "-i", "default"]
+        args += ["-map", "0:v"]
+        if self.audio:
+            args += ["-map", "1:a", "-c:a", "aac", "-b:a", "128k", "-af", "aresample=async=1000"]
+        args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-threads", "4",
+                 "-g", "60", "-fps_mode", "vfr", "-shortest",
+                 "-movflags", "+frag_keyframe+empty_moov+default_base_moof", path]
+        self.ff = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=self.log, env=env)
+        self.th = threading.Thread(target=self._writer, daemon=True)
+        self.th.start()
+
+    def push(self, data):
+        with self.cv:
+            if len(self.q) >= 6:
+                self.dropped += 1
+                return
+            self.q.append(data)
+            self.cv.notify()
+
+    def _writer(self):
+        while True:
+            with self.cv:
+                while not self.q:
+                    self.cv.wait()
+                data = self.q.popleft()
+            if data is None:
+                break
+            try:
+                self.ff.stdin.write(data)
+                self.frames += 1
+            except (BrokenPipeError, OSError, ValueError):
+                break
+        try:
+            self.ff.stdin.close()
+        except OSError:
+            pass
+
+    def stop(self, done):
+        secs = time.monotonic() - self.t0
+        with self.cv:
+            self.q.append(None)
+            self.cv.notify()
+
+        def finish():
+            self.th.join(timeout=10)
+            rc = None
+            for sig, wait in ((None, 4), (signal.SIGINT, 20), (signal.SIGKILL, 5)):
+                if sig:
+                    try:
+                        self.ff.send_signal(sig)
+                    except OSError:
+                        pass
+                try:
+                    rc = self.ff.wait(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if rc == 255 and os.path.exists(self.path) and os.path.getsize(self.path) > 0:
+                rc = 0
+            self.log.close()
+            ok = rc == 0 and os.path.exists(self.path) and os.path.getsize(self.path) > 0
+            done(self.path, ok, secs, self.frames, self.dropped)
+        threading.Thread(target=finish, daemon=True).start()
+
+
+# ----------------------------------------------------------------------------- self-test
+
+def selftest():
+    from gi.repository import GLib
+    cam, jpg = Camera(), Jpeg()
+    loop = GLib.MainLoop()
+    out, state, results = photo_dir(), {}, []
+    GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, cam.cm.event_fd, GLib.IOCondition.IN,
+                          lambda *a: (cam.handle(), True)[1])
+
+    def run(which):
+        state.clear()
+        state.update(n=0, which=which, t=time.monotonic())
+        cam.open(which, still=True)
+
+    def on_frame(view, addr, w, h, stride, md):
+        state["n"] += 1
+        key = (md.get("ExposureTime"), md.get("AnalogueGain"))
+        state["stable"] = state.get("stable", 0) + 1 if key == state.get("key") else 0
+        state["key"] = key
+        if state.get("done") or (state["n"] < SETTLE_MAX and (state["n"] < SETTLE_MIN or state["stable"] < 8)):
+            return
+        state["done"] = True
+        which = state["which"]
+        p = os.path.join(out, f"selftest_{which}.jpg")
+        jpg.save(bytearray(view), w, h, stride, p)
+        results.append(f"{which}: {w}x{h} -> {p} ({os.path.getsize(p) // 1024} KiB, {state['n']} frames, "
+                       f"{time.monotonic() - state['t']:.1f} s, exp {key[0]} us gain {key[1]})")
+
+        def next_step():
+            cam.close()
+            run("front") if which == "rear" else loop.quit()
+            return False
+        GLib.idle_add(next_step)
+
+    cam.on_frame = on_frame
+    GLib.timeout_add_seconds(60, lambda: (results.append("timeout"), loop.quit()))
+    run("rear")
+    loop.run()
+    cam.close()
+    print("\n".join(results))
+    return 0 if len(results) == 2 and "timeout" not in results else 1
+
+
+# ----------------------------------------------------------------------------- app
+
+RED, DIM = "#e53935", "#8e2420"
+CSS = f"""
+window.scam, window.scam .viewfinder {{ background: #000; }}
+.scam .bar {{ background: alpha(#000, 0.55); padding: 10px 14px; }}
+.scam label, .scam button, .scam .readout {{ color: {RED}; }}
+.scam .pill {{ border-radius: 999px; padding: 8px 16px; min-height: 40px; background: alpha(#000, 0.6);
+              border: 1px solid {DIM}; box-shadow: none; }}
+.scam .pill:hover {{ background: alpha({RED}, 0.12); }}
+.scam .pill:checked, .scam .pill.on {{ background: alpha({RED}, 0.22); border-color: {RED}; }}
+.scam .readout {{ font-feature-settings: "tnum"; font-weight: bold; }}
+.scam .shutter {{ min-width: 86px; min-height: 86px; border-radius: 999px; background: #fff;
+                 border: 5px solid #000; box-shadow: 0 0 0 3px {RED}; padding: 0; }}
+.scam .shutter.video {{ background: {RED}; box-shadow: 0 0 0 3px #fff; }}
+.scam .shutter.recording {{ background: {RED}; border-radius: 22px; box-shadow: 0 0 0 3px #fff; }}
+.scam .shutter:disabled {{ opacity: 0.4; }}
+.scam .flash {{ background: #fff; }}
+popover.scam-pop > contents {{ background: #000; border: 1px solid {DIM}; }}
+popover.scam-pop label, popover.scam-pop button {{ color: {RED}; }}
+popover.scam-pop scale trough highlight {{ background: {RED}; }}
+popover.scam-pop scale slider {{ background: {RED}; }}
+.scam toast {{ background: #000; color: {RED}; border: 1px solid {DIM}; }}
+"""
+
+
+def run_app():
+    os.environ.setdefault("GSK_RENDERER", "ngl")
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+    SETTINGS = os.path.join(GLib.get_user_config_dir(), "scam", "settings2.json")
+
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="SCAM")
+            Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+            self.add_css_class("scam")
+            self.set_default_size(1280, 820)
+            self.cfg = self.load_cfg()
+            self.jpg = Jpeg()
+            self.worker = Worker(lambda *a: GLib.idle_add(self.on_post, *a))
+            for name, *_ in ADJUST:
+                self.worker.set_control(name, self.cfg["adjust"][name])
+            self.worker.zoom = self.cfg["zoom"]
+            self.worker.lens.pos = self.cfg.get("lens", LENS_DEFAULT)
+            self.focus_box = None
+            self.worker.start()
+            self.rec = None
+            self.state = "starting"            # starting | ready | switching | error
+            self.token = 0
+            self.frame = None
+            self.build_ui()
+            self.connect("close-request", self.on_close)
+            self.open_camera()
+            GLib.timeout_add(400, self.update_readout)
+
+        # ---------------- settings
+        def load_cfg(self):
+            d = dict(camera="rear", mode="photo", video="1080p", grid=False, zoom=1.0, quality=95,
+                     adjust={n: dflt for n, _, _, dflt in ADJUST})
+            try:
+                saved = json.load(open(SETTINGS))
+                d.update({k: v for k, v in saved.items() if k != "adjust"})
+                d["adjust"].update(saved.get("adjust", {}))
+            except (OSError, ValueError):
+                pass
+            return d
+
+        def save_cfg(self):
+            try:
+                os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+                json.dump(self.cfg, open(SETTINGS, "w"), indent=1)
+            except OSError:
+                pass
+
+        # ---------------- UI
+        def pill(self, label, cb, toggle=False, active=False):
+            b = Gtk.ToggleButton(label=label, active=active) if toggle else Gtk.Button(label=label)
+            b.add_css_class("pill")
+            b.connect("toggled" if toggle else "clicked", cb)
+            return b
+
+        def build_ui(self):
+            prov = Gtk.CssProvider()
+            prov.load_from_string(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.toasts = Adw.ToastOverlay()
+            self.set_content(self.toasts)
+            ov = Gtk.Overlay()
+            ov.add_css_class("viewfinder")
+            self.toasts.set_child(ov)
+            self.pic = Gtk.Picture(hexpand=True, vexpand=True, content_fit=Gtk.ContentFit.CONTAIN)
+            ov.set_child(self.pic)
+            tap = Gtk.GestureClick()
+            tap.connect("released", self.on_tap)
+            self.pic.add_controller(tap)
+            self.draw = Gtk.DrawingArea(hexpand=True, vexpand=True, can_target=False)
+            self.draw.set_draw_func(self.on_draw)
+            ov.add_overlay(self.draw)
+            self.flash = Gtk.Box(hexpand=True, vexpand=True, can_target=False, opacity=0)
+            self.flash.add_css_class("flash")
+            ov.add_overlay(self.flash)
+
+            top = Gtk.CenterBox(valign=Gtk.Align.START)
+            top.add_css_class("bar")
+            handle = Gtk.WindowHandle(valign=Gtk.Align.START)
+            handle.set_child(top)
+            ov.add_overlay(handle)
+            left = Gtk.Box(spacing=8)
+            self.grid_btn = self.pill("Grid", lambda b: self.set_cfg("grid", b.get_active(), redraw=True),
+                                      toggle=True, active=self.cfg["grid"])
+            left.append(self.grid_btn)
+            self.adj_btn = Gtk.MenuButton(label="Adjust")
+            self.adj_btn.add_css_class("pill")
+            self.adj_btn.set_popover(self.build_adjust())
+            left.append(self.adj_btn)
+            self.focus_btn = Gtk.MenuButton(label="Focus")
+            self.focus_btn.add_css_class("pill")
+            self.focus_btn.set_popover(self.build_focus())
+            left.append(self.focus_btn)
+            top.set_start_widget(left)
+            self.readout = Gtk.Label(label="Starting camera…")
+            self.readout.add_css_class("readout")
+            top.set_center_widget(self.readout)
+            right = Gtk.Box(spacing=8)
+            menu = Gio.Menu()
+            vm = Gio.Menu()
+            for k in VIDEO_SIZES:
+                vm.append(f"Video {k}", f"win.video('{k}')")
+            menu.append_section(None, vm)
+            qm = Gio.Menu()
+            for q in (85, 95, 100):
+                qm.append(f"JPEG quality {q}", f"win.quality({q})")
+            menu.append_section(None, qm)
+            menu.append("Open photos folder", "win.folder")
+            menu.append("About SCAM", "win.about")
+            a = Gio.SimpleAction.new_stateful("video", GLib.VariantType.new("s"), GLib.Variant.new_string(self.cfg["video"]))
+            a.connect("activate", self.on_video_size)
+            self.add_action(a)
+            a = Gio.SimpleAction.new_stateful("quality", GLib.VariantType.new("i"), GLib.Variant.new_int32(self.cfg["quality"]))
+            a.connect("activate", lambda act, v: (act.set_state(v), self.set_cfg("quality", v.get_int32())))
+            self.add_action(a)
+            for name, cb in (("folder", self.on_folder), ("about", self.on_about)):
+                a = Gio.SimpleAction.new(name, None)
+                a.connect("activate", cb)
+                self.add_action(a)
+            mb = Gtk.MenuButton(menu_model=menu, icon_name="open-menu-symbolic")
+            mb.add_css_class("pill")
+            mb.get_popover().add_css_class("scam-pop")
+            right.append(mb)
+            right.append(Gtk.WindowControls(side=Gtk.PackType.END))
+            top.set_end_widget(right)
+
+            bottom = Gtk.CenterBox(valign=Gtk.Align.END)
+            bottom.add_css_class("bar")
+            ov.add_overlay(bottom)
+            lb = Gtk.Box(spacing=8)
+            self.photo_btn = self.pill("Photo", lambda *_: self.set_mode("photo"), toggle=True,
+                                       active=self.cfg["mode"] == "photo")
+            self.video_btn = self.pill("Video", lambda *_: self.set_mode("video"), toggle=True,
+                                       active=self.cfg["mode"] == "video")
+            self.video_btn.set_group(self.photo_btn)
+            lb.append(self.photo_btn)
+            lb.append(self.video_btn)
+            lb.append(self.pill("−", lambda *_: self.zoom(-1)))
+            self.zoom_lbl = Gtk.Label()
+            self.zoom_lbl.add_css_class("readout")
+            lb.append(self.zoom_lbl)
+            lb.append(self.pill("+", lambda *_: self.zoom(1)))
+            bottom.set_start_widget(lb)
+            self.shutter = Gtk.Button()
+            self.shutter.add_css_class("shutter")
+            self.shutter.connect("clicked", lambda *_: self.on_shutter())
+            bottom.set_center_widget(self.shutter)
+            self.switch_btn = self.pill("Front" if self.cfg["camera"] == "rear" else "Rear",
+                                        lambda *_: self.switch_camera())
+            bottom.set_end_widget(self.switch_btn)
+
+            keys = Gtk.EventControllerKey()
+            keys.connect("key-pressed", self.on_key)
+            self.add_controller(keys)
+            self.refresh_controls()
+
+        def build_adjust(self):
+            pop = Gtk.Popover()
+            pop.add_css_class("scam-pop")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=10, margin_bottom=10,
+                          margin_start=14, margin_end=14)
+            self.scales = {}
+            for name, lo, hi, dflt in ADJUST:
+                row = Gtk.Box(spacing=10)
+                row.append(Gtk.Label(label=name, width_chars=10, xalign=0))
+                s = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, 0.05)
+                s.set_size_request(300, -1)
+                s.set_value(self.cfg["adjust"][name])
+                s.add_mark(dflt, Gtk.PositionType.BOTTOM, None)
+                s.set_draw_value(True)
+                s.set_digits(2)
+                s.connect("value-changed", self.on_adjust, name)
+                row.append(s)
+                box.append(row)
+                self.scales[name] = s
+            reset = Gtk.Button(label="Reset")
+            reset.connect("clicked", lambda *_: [self.scales[n].set_value(d) for n, _, _, d in ADJUST])
+            box.append(reset)
+            pop.set_child(box)
+            return pop
+
+        def build_focus(self):
+            pop = Gtk.Popover()
+            pop.add_css_class("scam-pop")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=10, margin_bottom=10,
+                          margin_start=14, margin_end=14)
+            box.append(Gtk.Label(label="Tap the picture to focus there (rear camera).", xalign=0))
+            row = Gtk.Box(spacing=10)
+            row.append(Gtk.Label(label="Far", xalign=0))
+            self.focus_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, LENS_MAX, 4)
+            self.focus_scale.set_size_request(320, -1)
+            self.focus_scale.set_value(self.cfg.get("lens", LENS_DEFAULT))
+            self.focus_scale.set_draw_value(False)
+            self.focus_scale.connect("value-changed", self.on_manual_focus)
+            row.append(self.focus_scale)
+            row.append(Gtk.Label(label="Near", xalign=0))
+            box.append(row)
+            b = Gtk.Button(label="Focus on centre")
+            b.connect("clicked", lambda *_: self.start_af(0.5, 0.5))
+            box.append(b)
+            pop.set_child(box)
+            return pop
+
+        def on_manual_focus(self, scale):
+            if getattr(self, "_focus_from_af", False):
+                return
+            pos = int(scale.get_value())
+            self.cfg["lens"] = pos
+            self.focus_box = None
+            self.worker.send("mf", pos)
+            self.draw.queue_draw()
+
+        def start_af(self, nx, ny):
+            if self.cfg["camera"] != "rear":
+                self.toast("The front camera has fixed focus")
+                return
+            if self.state != "ready":
+                return
+            self.focus_box = ("hunting", nx, ny)
+            self.worker.send("af", *self.to_frame(nx, ny))
+            self.draw.queue_draw()
+
+        def to_frame(self, nx, ny):
+            """Point in the shown (zoom-cropped) picture -> normalised point in the full frame."""
+            z = self.cfg["zoom"]
+            return 0.5 + (nx - 0.5) / z, 0.5 + (ny - 0.5) / z
+
+        def on_adjust(self, scale, name):
+            v = round(scale.get_value(), 2)
+            self.cfg["adjust"][name] = v
+            self.worker.set_control(name, v)
+            self.save_cfg()
+
+        def refresh_controls(self):
+            video = self.cfg["mode"] == "video"
+            for c in ("video", "recording"):
+                self.shutter.remove_css_class(c)
+            if video:
+                self.shutter.add_css_class("recording" if self.rec else "video")
+            self.zoom_lbl.set_label(f"{self.cfg['zoom']:.1f}×")
+            ready = self.state == "ready"
+            self.switch_btn.set_label("Front" if self.cfg["camera"] == "rear" else "Rear")
+            self.switch_btn.set_sensitive(ready and not self.rec)
+            self.photo_btn.set_sensitive(ready and not self.rec)
+            self.video_btn.set_sensitive(ready and not self.rec)
+            self.shutter.set_sensitive(ready)
+
+        def set_cfg(self, k, v, redraw=False):
+            self.cfg[k] = v
+            self.save_cfg()
+            if redraw:
+                self.draw.queue_draw()
+
+        def toast(self, text, timeout=3):
+            self.toasts.add_toast(Adw.Toast(title=text, timeout=timeout))
+
+        # ---------------- camera control (all non-blocking)
+        def open_camera(self):
+            self.token += 1
+            video = self.cfg["mode"] == "video"
+            self.state = "switching" if self.frame else "starting"
+            self.readout.set_label(f"{NAMES[self.cfg['camera']]} camera…")
+            self.refresh_controls()
+            self.worker.send("open", self.cfg["camera"], VIDEO_SIZES[self.cfg["video"]] if video else None,
+                             not video, self.token)
+
+        def switch_camera(self):
+            if self.state != "ready" or self.rec:
+                return
+            self.cfg["camera"] = "front" if self.cfg["camera"] == "rear" else "rear"
+            self.save_cfg()
+            self.open_camera()
+
+        def set_mode(self, mode):
+            if self.cfg["mode"] == mode or self.rec:
+                return
+            self.cfg["mode"] = mode
+            self.save_cfg()
+            self.open_camera()
+
+        def on_video_size(self, act, v):
+            act.set_state(v)
+            self.set_cfg("video", v.get_string())
+            if self.cfg["mode"] == "video" and not self.rec:
+                self.open_camera()
+
+        def zoom(self, d):
+            z = min(4.0, max(1.0, round(self.cfg["zoom"] + 0.5 * d, 1)))
+            self.worker.zoom = z
+            self.focus_box = None
+            self.set_cfg("zoom", z, redraw=True)
+            self.refresh_controls()
+
+        def on_post(self, kind, *a):
+            if kind == "frame":
+                img, w, h = a
+                tex = Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8X8, GLib.Bytes.new(bytes(img)), w * 4)
+                self.pic.set_paintable(tex)
+                self.frame = (w, h)
+                self.worker.display_busy = False
+            elif kind == "opened":
+                token, which, size = a
+                if token == self.token:
+                    self.state = "ready"
+                    self.refresh_controls()
+                    self.draw.queue_draw()
+            elif kind == "open-failed":
+                token, which, err = a
+                if token == self.token:
+                    self.state = "error"
+                    self.readout.set_label("Camera unavailable")
+                    self.refresh_controls()
+                    self.toast(f"{NAMES[which]} camera: {err}. Another app may be using it.", 6)
+            elif kind == "error":
+                self.toast(a[0])
+            elif kind == "photo-saved":
+                self.toast(a[0])
+            elif kind == "af-done":
+                pos, ok = a
+                if self.focus_box:
+                    self.focus_box = ("locked" if ok else "failed", *self.focus_box[1:])
+                self.cfg["lens"] = pos
+                self._focus_from_af = True
+                self.focus_scale.set_value(pos)
+                self._focus_from_af = False
+                if not ok:
+                    self.toast("Not enough detail to focus on there")
+                self.draw.queue_draw()
+                GLib.timeout_add(1500, self.clear_focus_box)
+            return False
+
+        def clear_focus_box(self):
+            if self.focus_box and self.focus_box[0] != "hunting":
+                self.focus_box = None
+                self.draw.queue_draw()
+            return False
+
+        # ---------------- photo / video
+        def on_shutter(self):
+            if self.state != "ready":
+                return
+            if self.cfg["mode"] == "video":
+                self.stop_recording() if self.rec else self.start_recording()
+                return
+            path, q = new_path(photo_dir(), ".jpg"), self.cfg["quality"]
+            zoom = self.cfg["zoom"]
+            self.flash.set_opacity(0.7)
+            GLib.timeout_add(110, lambda: self.flash.set_opacity(0) or False)
+
+            def got(buf, w, h, stride):           # runs on the camera thread
+                def save():
+                    try:
+                        crop = crop_for(w, h, zoom)
+                        self.jpg.save(buf, w, h, stride, path, q, crop)
+                        msg = f"Saved {os.path.basename(path)} ({crop[2]}×{crop[3]})"
+                    except Exception as e:
+                        msg = f"Photo not saved: {e}"
+                    GLib.idle_add(self.on_post, "photo-saved", msg)
+                threading.Thread(target=save, daemon=True).start()
+            self.worker.photo_cb = got
+
+        def start_recording(self):
+            w, h = self.worker.stats["size"]
+            if not w:
+                return
+            path = new_path(video_dir(), ".mp4")
+            try:
+                self.rec = Recorder(path, w, h)
+            except Exception as e:
+                self.toast(f"Recording failed: {e}")
+                return
+            self.worker.rec = self.rec
+            self.refresh_controls()
+
+        def stop_recording(self):
+            rec, self.rec = self.rec, None
+            self.worker.rec = None
+            self.refresh_controls()
+
+            def done(path, ok, secs, frames, dropped):
+                msg = (f"Saved {os.path.basename(path)}: {secs:.0f} s, {frames} frames"
+                       + (f", {dropped} dropped" if dropped else "")) if ok else "Video not saved (see ~/.cache/scam/ffmpeg.log)"
+                GLib.idle_add(self.on_post, "photo-saved", msg)
+            rec.stop(done)
+
+        # ---------------- overlay, readout, input
+        def picture_rect(self):
+            if not self.frame:
+                return None
+            aw, ah = self.pic.get_width(), self.pic.get_height()
+            w, h = self.frame
+            s = min(aw / w, ah / h)
+            return (aw - w * s) / 2, (ah - h * s) / 2, w * s, h * s
+
+        def on_tap(self, gesture, n, x, y):
+            r = self.picture_rect()
+            if not r:
+                return
+            nx, ny = (x - r[0]) / r[2], (y - r[1]) / r[3]
+            if 0 <= nx <= 1 and 0 <= ny <= 1:
+                self.start_af(nx, ny)
+
+        def on_draw(self, area, cr, aw, ah):
+            if not self.frame:
+                return
+            fb = getattr(self, "focus_box", None)
+            if fb:
+                r = self.picture_rect()
+                state, nx, ny = fb
+                bw, bh = r[2] / 5 * self.cfg["zoom"] / self.cfg["zoom"], r[3] / 5
+                cx, cy = r[0] + nx * r[2], r[1] + ny * r[3]
+                if state == "locked":
+                    cr.set_source_rgba(1, 1, 1, 0.9)
+                else:
+                    cr.set_source_rgba(0.9, 0.22, 0.21, 0.95)
+                cr.set_line_width(3 if state == "hunting" else 2)
+                cr.rectangle(cx - bw / 2, cy - bh / 2, bw, bh)
+                cr.stroke()
+            if not self.cfg["grid"]:
+                return
+            w, h = self.frame
+            s = min(aw / w, ah / h)
+            dw, dh = w * s, h * s
+            x0, y0 = (aw - dw) / 2, (ah - dh) / 2
+            cr.set_source_rgba(0.9, 0.22, 0.21, 0.55)
+            cr.set_line_width(1)
+            for i in (1, 2):
+                cr.move_to(x0 + dw * i / 3, y0)
+                cr.line_to(x0 + dw * i / 3, y0 + dh)
+                cr.move_to(x0, y0 + dh * i / 3)
+                cr.line_to(x0 + dw, y0 + dh * i / 3)
+            cr.stroke()
+
+        def update_readout(self):
+            if self.state == "ready":
+                st = self.worker.stats
+                w, h = st["size"]
+                parts = [NAMES[self.cfg["camera"]], f"{w}×{h}", f"{st['fps']:.0f} fps"]
+                md = st["md"]
+                exp, gain = md.get("ExposureTime"), md.get("AnalogueGain")
+                if exp:
+                    parts.append(f"1/{round(1e6 / exp)}" if exp < 5e5 else f"{exp / 1e6:.1f} s")
+                if gain:
+                    parts.append(f"gain {gain:.1f}")
+                if self.rec:
+                    parts.append(f"● REC {time.monotonic() - self.rec.t0:.0f} s")
+                self.readout.set_label("  ·  ".join(parts))
+            return True
+
+        def on_key(self, ctrl, keyval, code, state):
+            k = Gdk.keyval_name(keyval)
+            if k == "space":
+                self.on_shutter()
+            elif k in ("c", "C"):
+                self.switch_camera()
+            elif k in ("v", "V"):
+                self.set_mode("video" if self.cfg["mode"] == "photo" else "photo")
+                (self.video_btn if self.cfg["mode"] == "video" else self.photo_btn).set_active(True)
+            elif k in ("g", "G"):
+                self.grid_btn.set_active(not self.grid_btn.get_active())
+            elif k in ("plus", "equal", "KP_Add"):
+                self.zoom(1)
+            elif k in ("minus", "KP_Subtract"):
+                self.zoom(-1)
+            else:
+                return False
+            return True
+
+        def on_folder(self, *_):
+            Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(photo_dir(), None), None)
+
+        def on_about(self, *_):
+            Adw.AboutDialog(application_name="SCAM", version=VERSION, application_icon="scam",
+                            comments="Camera for the Galaxy Tab S7 FE on the mainline kernel (libcamera).").present(self)
+
+        def on_close(self, *_):
+            if self.rec:
+                self.stop_recording()
+            self.worker.send("quit")
+            self.worker.join(timeout=3)
+            return False
+
+    app = Adw.Application(application_id=APP_ID)
+    app.connect("activate", lambda a: (a.get_active_window() or Window(a)).present())
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
+    if "--version" in sys.argv:
+        print(VERSION)
+        sys.exit(0)
+    sys.exit(run_app())

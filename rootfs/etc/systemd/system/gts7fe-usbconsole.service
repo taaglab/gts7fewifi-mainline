@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Root login on the USB serial port (ttyGS0)
+# Replaces serial-getty@ttyGS0. With no computer attached, systemd's TTY setup for
+# that unit blocked writing to ttyGS0 while holding the /dev/console lock, and
+# PID 1 then hung on the lock (boots stalled for many minutes). Here systemd does
+# no TTY handling at all: agetty opens the port itself, so it can only block itself.
+After=dev-ttyGS0.device
+BindsTo=dev-ttyGS0.device
+
+[Service]
+ExecStart=/sbin/agetty --autologin root --noreset --noclear --keep-baud 115200,57600,38400,9600 ttyGS0 vt220
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=5
+SendSIGHUP=yes
+
+[Install]
+WantedBy=multi-user.target

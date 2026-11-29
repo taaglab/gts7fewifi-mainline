@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/firmware/qcom,scm.h>
+// base2: modem (GPS) and ADSP (sensors, later audio) on mainline remoteproc.
+// Firmware: Samsung DYE1 images under /usr/lib/firmware/qcom/sm7325/samsung/gts7fewifi
+// on Debian's root (not in the initramfs, so an early ADSP auto-boot fails
+// harmlessly and the ADSP is started later by a service).
+
+/ {
+    reserved-memory {
+        // Stock pil_adsp_mem is 0x84700000 + 0x4800000 and Samsung's adsp.mdt
+        // spans 0x4800000. Kodiak's adsp_mem (0x86700000 + 0x2800000) is too
+        // small; replace it and Codex's split lower half with the stock region.
+        /delete-node/ firmware-reserved@84700000;
+        /delete-node/ adsp@86700000;
+        adsp_mem: adsp@84700000 {
+            reg = <0x0 0x84700000 0x0 0x4800000>;
+            no-map;
+        };
+    };
+};
+
+// Stock shared rmtfs with the modem and its navigation VM (qcom,vm-nav-path),
+// as the Fairphone 5 does; GNSS needs the NAV VM.
+&rmtfs_mem {
+    qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>, <QCOM_SCM_VMID_NAV>;
+};
+
+&remoteproc_adsp {
+    firmware-name = "qcom/sm7325/samsung/gts7fewifi/adsp.mdt";
+    status = "okay";
+};
+
+// auto_boot is false for mpss: started on demand by the GNSS service, after
+// rmtfs (read-only) and tqftpserv are running.
+&remoteproc_mpss {
+    firmware-name = "qcom/sm7325/samsung/gts7fewifi/modem.mdt";
+    status = "okay";
+};

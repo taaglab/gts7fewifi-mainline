@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Galaxy Tab S7 FE Wi-Fi, SM-T733, board revision 02.
+ * Recovery-slot diagnostics only. All RPMh LDOs start in HPM, as on FP5/spacewar.
+ * Display only via the bootloader's splash framebuffer (simple-framebuffer).
+ * Graphics, remote processors, audio and charging are not enabled.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include "sm7325.dtsi"
+#include "pm7325.dtsi"
+#include "pmk8350.dtsi"
+
+/ {
+	model = "Samsung Galaxy Tab S7 FE Wi-Fi (SM-T733)";
+	compatible = "samsung,gts7fewifi", "qcom,sm7325";
+	chassis-type = "tablet";
+	qcom,msm-id = <0x1db 0x10000>, <0x203 0x10000>;
+	qcom,board-id = <0x22 0x02>;
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * ABL leaves the FT8203 TS124QDM panel scanning out of the
+		 * continuous-splash buffer (1600x2560 video mode). Same layout as
+		 * qcm6490-fairphone-fp5 / sm7325-xiaomi-taoyao.
+		 */
+		framebuffer0: framebuffer {
+			compatible = "simple-framebuffer";
+			memory-region = <&cont_splash_mem>;
+			width = <1600>;
+			height = <2560>;
+			stride = <(1600 * 4)>;
+			format = "a8r8g8b8";
+			clocks = <&gcc GCC_DISP_HF_AXI_CLK>;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&volume_up_default>;
+
+		key-volume-up {
+			label = "Volume up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&pm7325_gpios 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+};
+
+&pm7325_gpios {
+	volume_up_default: volume-up-state {
+		pins = "gpio6";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-pull-up;
+		input-enable;
+		power-source = <1>;
+	};
+};
+
+#include "sm-t733-reserved-memory.dtsi"
+
+&{/memory@80000000} {
+	reg = <0 0x80000000 0 0x3b900000>,
+	      <1 0x00000000 0 0x80000000>,
+	      <0 0xc0000000 0 0x40000000>,
+	      <0 0xbbf00000 0 0x01e00000>;
+};
+
+/*
+ * RPMh resources and initial voltages below come from the saved, working
+ * SM-T733 DT and regulator readout. Ancillary board rails are left to firmware.
+ */
+&apps_rsc {
+	regulators-0 {
+		compatible = "qcom,pm7325-rpmh-regulators";
+		qcom,pmic-id = "b";
+
+		usb_3p05: ldo2 {
+			/* Nearest mainline 8 mV step to the observed 3.05 V. */
+			regulator-min-microvolt = <3048000>;
+			regulator-max-microvolt = <3048000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		ufs_phy_1p2: ldo6 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		ufs_vcc: ldo7 {
+			regulator-min-microvolt = <2952000>;
+			regulator-max-microvolt = <2952000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		ufs_vccq: ldo9 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-1 {
+		compatible = "qcom,pm8350c-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		usb_1p8: ldo1 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		phy_core: ldo10 {
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+/*
+ * Clocks owned by TZ/hypervisor on Android-firmware Kodiak devices. Touching
+ * them from Linux locks up the SoC. This is the superset used by mainline
+ * qcm6490-fairphone-fp5 and qcm6490-shift-otter (sm7325 boards list 13 of these).
+ */
+&gcc {
+	protected-clocks = <GCC_CFG_NOC_LPASS_CLK>,
+			   <GCC_EDP_CLKREF_EN>,
+			   <GCC_MSS_CFG_AHB_CLK>,
+			   <GCC_MSS_GPLL0_MAIN_DIV_CLK_SRC>,
+			   <GCC_MSS_OFFLINE_AXI_CLK>,
+			   <GCC_MSS_Q6SS_BOOT_CLK_SRC>,
+			   <GCC_MSS_Q6_MEMNOC_AXI_CLK>,
+			   <GCC_MSS_SNOC_AXI_CLK>,
+			   <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
+			   <GCC_QSPI_CORE_CLK>,
+			   <GCC_QSPI_CORE_CLK_SRC>,
+			   <GCC_SEC_CTRL_CLK_SRC>,
+			   <GCC_WPSS_AHB_BDG_MST_CLK>,
+			   <GCC_WPSS_AHB_CLK>,
+			   <GCC_WPSS_RSCP_CLK>;
+};
+
+&ufs_mem_hc {
+	reset-gpios = <&tlmm 175 GPIO_ACTIVE_LOW>;
+	vcc-supply = <&ufs_vcc>;
+	vcc-max-microamp = <800000>;
+	vccq-supply = <&ufs_vccq>;
+	vccq-max-microamp = <900000>;
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	vdda-phy-supply = <&phy_core>;
+	vdda-pll-supply = <&ufs_phy_1p2>;
+	status = "okay";
+};
+
+&usb_1_hsphy {
+	vdda-pll-supply = <&phy_core>;
+	vdda18-supply = <&usb_1p8>;
+	vdda33-supply = <&usb_3p05>;
+	status = "okay";
+};
+
+&sdhc_2 {
+	bus-width = <4>;
+	cd-gpios = <&tlmm 91 GPIO_ACTIVE_LOW>;
+	status = "disabled";
+};
+
+/* The first diagnostic will need USB peripheral mode for local ACM logs. */
+&usb_1 {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	qcom,select-utmi-as-pipe-clk;
+	phys = <&usb_1_hsphy>;
+	phy-names = "usb2-phy";
+	status = "okay";
+};
+
+/* Samsung 5.4 sec_debug.h: PON_RESTART_REASON_NORMALBOOT = 0x14.
+ * The inherited cell is SID0 SDAM2 0x7148 bits [7:1], not PON 0x138f.
+ * Nonzero normal magic also avoids reboot-mode.c skipping zero writes.
+ */
+&{/reboot-mode} {
+    mode-normal = <0x14>;
+};
+
+/* Existing syscon spans 0x146a5000..0x146aafff.
+ * Samsung msm-poweroff.c: explicit ordinary restart = 0x77665501.
+ * Touch only the restart-reason word at 0x146aa65c, never dload flags.
+ */
+&{/soc@0/sram@146a5000} {
+    reboot-mode {
+        compatible = "syscon-reboot-mode";
+        offset = <0x565c>;
+        mask = <0xffffffff>;
+        mode-normal = <0x77665501>;
+    };
+};
+
+&pon_pwrkey { status = "okay"; };
+/* No modes on pmk8350_pon: no writes to its unrelated 0x138f spare. */
+&pmk8350_vadc { status = "disabled"; };
+&pmk8350_adc_tm { status = "disabled"; };
+&pmk8350_rtc { status = "disabled"; };
+&pmk8350_gpios { status = "disabled"; };
+/* Only SDAM2 provides the reboot cell; all other added SDAMs stay off. */
+&pmk8350_sdam_1 { status = "disabled"; };
+&pmk8350_sdam_5 { status = "disabled"; };
+&pmk8350_sdam_13 { status = "disabled"; };
+&pmk8350_sdam_14 { status = "disabled"; };
+&pmk8350_sdam_21 { status = "disabled"; };
+&pmk8350_sdam_22 { status = "disabled"; };
+&pmk8350_sdam_23 { status = "disabled"; };
+&pmk8350_sdam_41 { status = "disabled"; };
+&pmk8350_sdam_46 { status = "disabled"; };
+
+/* Keep the firmware framebuffer for scanout while validating Adreno rendering. */
+&gpu {
+	status = "okay";
+};
+
+&gpu_zap_shader {
+	/* Samsung's signed split image is already installed in Debian. */
+	firmware-name = "a660_zap.mdt";
+};

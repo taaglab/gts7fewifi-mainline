@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# FurMark 2 on the S7 FE.
+# - GUI window: CPU drawing (llvmpipe). On Zink/Turnip its window renders solid black.
+# - Stress test: /mnt/sdcard/apps/furmark2/furmark is a wrapper that reloads
+#   /etc/s7fe/app-gpu.env, so the test itself runs on the patched driver.
+# GUI drawn at 2x because GNOME's xwayland-native-scaling leaves X11 apps unscaled.
+# Logs: ~/s7fe-gpu/furmark-last.log (GUI), ~/s7fe-gpu/furmark-test-last.log (test)
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
+export DISPLAY="${DISPLAY:-:0}"
+unset LD_PRELOAD LD_LIBRARY_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBGL_DRIVERS_PATH \
+      GBM_BACKENDS_PATH LIBGL_KOPPER_DISABLE VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE ZINK_DEBUG
+export GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1
+echo "started $(date) args: $*" > "$HOME/s7fe-gpu/furmark-last.log"
+cd /mnt/sdcard/apps/furmark2 || exit 1
+exec ./FurMark_GUI /dpi_scale=2.0 "$@" >> "$HOME/s7fe-gpu/furmark-last.log" 2>&1

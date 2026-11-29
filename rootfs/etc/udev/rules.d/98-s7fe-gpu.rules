@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Owner-approved local rendering access for KGSL and shared ION graphics buffers.
+SUBSYSTEM=="kgsl", KERNEL=="kgsl-3d0", GROUP="render", MODE="0660"
+SUBSYSTEM=="misc", KERNEL=="ion", GROUP="render", MODE="0660"

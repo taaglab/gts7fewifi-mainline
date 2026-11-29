@@ -1,0 +1,111 @@
+Subject: [PATCH 04/14] ASoC: qcom: sm8250: configure the SM-T733 QUAT TDM speaker link
+
+16-bit words in 32-bit slots. A 24-bit link produced crunchy audio on the tested unit.
+
+---
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -3,6 +3,7 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+@@ -28,6 +29,74 @@
+ 	bool jack_setup;
+ };
+ 
++/* Samsung 5.4 live DT: QUAT TDM, 4 x 32-bit, DSP_A/IB_NF.
++ * The AFE channel map uses byte offsets, not slot indexes.
++ */
++static bool gts7fe_quat_link(struct snd_soc_pcm_runtime *rtd)
++{
++	return of_machine_is_compatible("samsung,gts7fewifi") &&
++		snd_soc_rtd_to_cpu(rtd, 0)->id == QUATERNARY_TDM_RX_0;
++}
++
++static int gts7fe_quat_hw_params(struct snd_pcm_substream *substream,
++			       struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0), *codec;
++	const unsigned int offsets[] = { 0, 4 };
++	const unsigned int left_slots[] = { 0, 1 }, right_slots[] = { 1, 0 };
++	u32 address;
++	int ret, i;
++
++	if (!gts7fe_quat_link(rtd))
++		return 0;
++	if (params_rate(params) != 48000 || params_channels(params) != 2 ||
++	    params_format(params) != SNDRV_PCM_FORMAT_S16_LE)
++		return -EINVAL;
++	ret = snd_soc_dai_set_tdm_slot(cpu, 0, 3, 4, 32);
++	if (ret)
++		return ret;
++	ret = snd_soc_dai_set_channel_map(cpu, 0, NULL, 2, offsets);
++	if (ret)
++		return ret;
++	for_each_rtd_codec_dais(rtd, i, codec) {
++		ret = snd_soc_dai_set_fmt(codec, SND_SOC_DAIFMT_DSP_A |
++			SND_SOC_DAIFMT_IB_NF | SND_SOC_DAIFMT_CBC_CFC);
++		if (ret)
++			return ret;
++		ret = snd_soc_dai_set_tdm_slot(codec, 0, 3, 4, 32);
++		if (ret)
++			return ret;
++		ret = of_property_read_u32(codec->component->dev->of_node, "reg", &address);
++		if (ret || (address != 0x30 && address != 0x31))
++			return ret ? ret : -EINVAL;
++		ret = snd_soc_dai_set_channel_map(codec, 0, NULL, 2,
++				address == 0x30 ? left_slots : right_slots);
++		if (ret)
++			return ret;
++		ret = snd_soc_dai_set_sysclk(codec, 0, 6144000, SND_SOC_CLOCK_IN);
++		if (ret)
++			return ret;
++	}
++	return snd_soc_dai_set_sysclk(cpu, Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT,
++				     6144000, SNDRV_PCM_STREAM_PLAYBACK);
++}
++
++static void gts7fe_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	int ret;
++
++	if (!gts7fe_quat_link(rtd)) {
++		qcom_snd_sdw_shutdown(substream);
++		return;
++	}
++	ret = snd_soc_dai_set_sysclk(snd_soc_rtd_to_cpu(rtd, 0),
++		Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT, 0, SNDRV_PCM_STREAM_PLAYBACK);
++	if (ret)
++		dev_err(rtd->dev, "Failed to disable QUAT TDM clock: %d\n", ret);
++}
++
+ static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+@@ -66,6 +135,9 @@
+ 
+ 	rate->min = rate->max = 48000;
+ 	channels->min = channels->max = 2;
++	/* SM-T733: 16-bit words in the 32-bit QUAT TDM slots; never 24-bit. */
++	if (gts7fe_quat_link(rtd))
++		snd_mask_none(fmt);
+ 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 
+ 	return 0;
+@@ -155,7 +227,8 @@
+ 
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.shutdown = gts7fe_snd_shutdown,
++	.hw_params = gts7fe_quat_hw_params,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };

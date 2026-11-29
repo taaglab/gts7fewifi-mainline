@@ -1,0 +1,443 @@
+Subject: [PATCH 05/14] ASoC: qdsp6: reuse the ASM stream across stop and prepare
+
+STOP pauses and flushes; closing a paused stream wedged the DSP on the SM-T733.
+
+---
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -4,6 +4,8 @@
+ 
+ #include <dt-bindings/sound/qcom,q6asm.h>
+ #include <linux/mutex.h>
++#include <linux/delay.h>
++#include <linux/preempt.h>
+ #include <linux/wait.h>
+ #include <linux/module.h>
+ #include <linux/atomic.h>
+@@ -291,6 +293,32 @@
+ 		hdr->token = ac->session;
+ }
+ 
++/*
++ * SM-T733: APR uses rpmsg_trysend(), which returns -EBUSY whenever the ADSP has
++ * no free GLINK rx intent. The DSP re-queues intents as it processes earlier
++ * packets, which GLINK learns about through an interrupt, so only retry where
++ * we may sleep (with interrupts enabled) and give up after ~150 ms. Commands
++ * must not be dropped on a transient -EBUSY: a lost RUN/CLOSE/MEM_UNMAP wedges
++ * the ASM session. Data writes/reads keep their own non-blocking retry paths.
++ */
++static int q6asm_apr_send(struct apr_device *adev, struct apr_pkt *pkt)
++{
++	unsigned int tries = 0;
++	int rc;
++
++	for (;;) {
++		rc = apr_send_pkt(adev, pkt);
++		if (rc != -EBUSY || !preemptible() || ++tries > 100)
++			break;
++		usleep_range(1000, 2000);
++	}
++	if (rc == -EBUSY)
++		dev_warn_ratelimited(&adev->dev, "APR busy: opcode %x not sent after %u tries\n",
++				     pkt->hdr.opcode, tries);
++	return rc;
++}
++
++
+ static int q6asm_apr_send_session_pkt(struct q6asm *a, struct audio_client *ac,
+ 				      struct apr_pkt *pkt, uint32_t rsp_opcode)
+ {
+@@ -300,7 +328,7 @@
+ 	mutex_lock(&ac->cmd_lock);
+ 	ac->result.opcode = 0;
+ 	ac->result.status = 0;
+-	rc = apr_send_pkt(a->adev, pkt);
++	rc = q6asm_apr_send(a->adev, pkt);
+ 	if (rc < 0)
+ 		goto err;
+ 
+@@ -588,6 +616,22 @@
+ 	return ac;
+ }
+ 
++/*
++ * SM-T733: after a FLUSH has returned every queued buffer, restart the write
++ * ring at buffer 0 so it lines up with ALSA's re-prepared stream position.
++ */
++void q6asm_reset_ring(struct audio_client *ac, unsigned int dir)
++{
++	struct audio_port_data *port = &ac->port[dir];
++	unsigned long flags;
++
++	spin_lock_irqsave(&ac->lock, flags);
++	port->dsp_buf = 0;
++	atomic_set(&port->hw_ptr, 0);
++	spin_unlock_irqrestore(&ac->lock, flags);
++}
++EXPORT_SYMBOL_GPL(q6asm_reset_ring);
++
+ int q6asm_get_hw_pointer(struct audio_client *ac, unsigned int dir)
+ {
+ 	struct audio_port_data *data = &ac->port[dir];
+@@ -884,7 +928,7 @@
+ 	ac->result.opcode = 0;
+ 	ac->result.status = 0;
+ 
+-	rc = apr_send_pkt(ac->adev, pkt);
++	rc = q6asm_apr_send(ac->adev, pkt);
+ 	if (rc < 0)
+ 		goto err;
+ 
+@@ -1023,7 +1067,7 @@
+ 	if (wait) {
+ 		rc = q6asm_ac_send_cmd_sync(ac, pkt);
+ 	} else {
+-		rc = apr_send_pkt(ac->adev, pkt);
++		rc = q6asm_apr_send(ac->adev, pkt);
+ 		if (rc == pkt_size)
+ 			rc = 0;
+ 	}
+@@ -1311,7 +1355,7 @@
+ 
+ 	pkt->hdr.opcode = cmd;
+ 	*samples = num_samples;
+-	rc = apr_send_pkt(ac->adev, pkt);
++	rc = q6asm_apr_send(ac->adev, pkt);
+ 	if (rc == pkt_size)
+ 		rc = 0;
+ 
+@@ -1553,8 +1597,18 @@
+ 	spin_unlock_irqrestore(&ac->lock, flags);
+ 	rc = apr_send_pkt(ac->adev, pkt);
+ 	if (rc == pkt_size)
+-		rc = 0;
+-
++		return 0;
++	if (rc < 0) {
++		/*
++		 * Not sent (e.g. -EBUSY: no free GLINK rx intent on the DSP side).
++		 * Give the buffer slot back so the caller can retry it; otherwise
++		 * dsp_buf runs ahead of the DSP and the stream desyncs for good.
++		 */
++		spin_lock_irqsave(&ac->lock, flags);
++		port->dsp_buf = port->dsp_buf ? port->dsp_buf - 1 :
++						 port->num_periods - 1;
++		spin_unlock_irqrestore(&ac->lock, flags);
++	}
+ 	return rc;
+ }
+ EXPORT_SYMBOL_GPL(q6asm_write_async);
+@@ -1604,7 +1658,7 @@
+ 	if (wait)
+ 		rc = q6asm_ac_send_cmd_sync(ac, &pkt);
+ 	else
+-		return apr_send_pkt(ac->adev, &pkt);
++		return q6asm_apr_send(ac->adev, &pkt);
+ 
+ 	if (rc < 0)
+ 		return rc;
+diff --git a/sound/soc/qcom/qdsp6/q6asm.h b/sound/soc/qcom/qdsp6/q6asm.h
+--- a/sound/soc/qcom/qdsp6/q6asm.h
++++ b/sound/soc/qcom/qdsp6/q6asm.h
+@@ -149,4 +149,5 @@
+ 			     size_t period_sz, unsigned int periods);
+ int q6asm_unmap_memory_regions(unsigned int dir, struct audio_client *ac);
+ int q6asm_get_hw_pointer(struct audio_client *ac, unsigned int dir);
++void q6asm_reset_ring(struct audio_client *ac, unsigned int dir);
+ #endif /* __Q6_ASM_H__ */
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -55,6 +55,10 @@
+ 	struct snd_codec codec;
+ 	struct snd_dma_buffer dma_buffer;
+ 	spinlock_t lock;
++	struct delayed_work retry_work;	/* SM-T733: re-queue playback after APR -EBUSY */
++	bool stopped;			/* SM-T733: playback stopped+flushed, awaiting prepare */
++	unsigned int mapped_pcm_count;	/* SM-T733: buffer layout of the open stream */
++	unsigned int mapped_periods;
+ 	phys_addr_t phys;
+ 	unsigned int pcm_size;
+ 	unsigned int pcm_count;
+@@ -176,6 +180,49 @@
+ 	.descriptor[0].formats = 0,
+ };
+ 
++/*
++ * Queue every complete period the application has written but the DSP has
++ * not been given yet. APR sends with rpmsg_trysend(), so a burst of writes
++ * can hit -EBUSY when the DSP has no free GLINK rx intent; leave those
++ * periods pending and retry on the next ack() or WRITE_DONE instead of
++ * dropping them (which starved the stream and wedged the AFE port).
++ */
++static int q6asm_dai_queue_playback(struct device *dev,
++				    struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct q6asm_dai_rtd *prtd = runtime->private_data;
++	int ret = 0;
++
++	guard(spinlock_irqsave)(&prtd->lock);
++	/* Stream closing or client already freed: a late WRITE_DONE must not touch it. */
++	if (prtd->state != Q6ASM_STREAM_RUNNING || !prtd->audio_client || prtd->stopped)
++		return 0;
++	while (runtime->control->appl_ptr - prtd->queue_ptr >= runtime->period_size) {
++		ret = q6asm_write_async(prtd->audio_client, prtd->stream_id,
++					prtd->pcm_count, 0, 0, 0);
++		if (ret == -EBUSY || ret == -EAGAIN) {
++			/* No GLINK intent free: retry shortly from process context. */
++			schedule_delayed_work(&prtd->retry_work, msecs_to_jiffies(2));
++			return 0;
++		}
++		if (ret < 0) {
++			dev_err_ratelimited(dev, "Error queuing playback buffer %d\n", ret);
++			return ret;
++		}
++		prtd->queue_ptr += runtime->period_size;
++	}
++	return 0;
++}
++
++static void q6asm_dai_retry_work(struct work_struct *work)
++{
++	struct q6asm_dai_rtd *prtd = container_of(to_delayed_work(work),
++						  struct q6asm_dai_rtd, retry_work);
++
++	q6asm_dai_queue_playback(prtd->substream->pcm->card->dev, prtd->substream);
++}
++
+ static void event_handler(uint32_t opcode, uint32_t token,
+ 			  void *payload, void *priv)
+ {
+@@ -189,10 +236,12 @@
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_WRITE_DONE:
+ 		snd_pcm_period_elapsed(substream);
++		/* A buffer came back: retry anything left pending by -EBUSY. */
++		q6asm_dai_queue_playback(substream->pcm->card->dev, substream);
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_READ_DONE:
+ 		snd_pcm_period_elapsed(substream);
+-		if (prtd->state == Q6ASM_STREAM_RUNNING)
++		if (prtd->state == Q6ASM_STREAM_RUNNING && prtd->audio_client)
+ 			q6asm_read(prtd->audio_client, prtd->stream_id);
+ 
+ 		break;
+@@ -223,24 +272,65 @@
+ 
+ 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
+ 	/* rate and channels are sent to audio driver */
++	if (prtd->state == Q6ASM_STREAM_RUNNING &&
++	    substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
++	    prtd->mapped_pcm_count == prtd->pcm_count &&
++	    prtd->mapped_periods == prtd->periods) {
++		unsigned long flags;
++
++		/*
++		 * SM-T733 (downstream msm-pcm-q6 model): re-prepare after STOP
++		 * reuses the open ASM stream, ADM path and AFE port. Closing any of
++		 * them while buffers sat in the paused DSP was never ACKed and
++		 * wedged audio. Flush (synchronously, so every buffer is back),
++		 * restart the ring at 0 to match ALSA, and let START send RUN.
++		 */
++		spin_lock_irqsave(&prtd->lock, flags);
++		prtd->stopped = true;
++		spin_unlock_irqrestore(&prtd->lock, flags);
++		cancel_delayed_work_sync(&prtd->retry_work);
++		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_FLUSH);
++		if (ret < 0)
++			dev_warn(dev, "re-prepare flush failed %d\n", ret);
++		q6asm_reset_ring(prtd->audio_client, substream->stream);
++		spin_lock_irqsave(&prtd->lock, flags);
++		prtd->queue_ptr = 0;
++		prtd->stopped = false;
++		spin_unlock_irqrestore(&prtd->lock, flags);
++		return 0;
++	}
++
+ 	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+-		/* clear the previous setup if any  */
+-		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
+-		if (ret < 0) {
+-			dev_err(dev, "Failed to close q6asm stream %d\n", prtd->stream_id);
+-			return ret;
++		unsigned long flags;
++
++		/*
++		 * SM-T733: clear the previous setup. Our STOP pauses playback, so
++		 * the DSP may still hold queued buffers and then never ACKs CLOSE
++		 * (CMD 10bcd timeout -> unmap timeout -> error[1] on every later
++		 * prepare). Stop re-queuing first, flush the DSP's buffers, then
++		 * close. A failed close must not leave the stream marked RUNNING.
++		 */
++		spin_lock_irqsave(&prtd->lock, flags);
++		prtd->state = Q6ASM_STREAM_STOPPED;
++		spin_unlock_irqrestore(&prtd->lock, flags);
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++			cancel_delayed_work_sync(&prtd->retry_work);
++			ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_FLUSH);
++			if (ret < 0)
++				dev_warn(dev, "flush before close failed %d\n", ret);
+ 		}
+ 
++		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
++		if (ret < 0)
++			dev_err(dev, "Failed to close q6asm stream %d (%d)\n", prtd->stream_id, ret);
++
+ 		ret = q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
+-		if (ret < 0) {
+-			dev_err(dev, "Failed to unmap memory regions for q6asm stream %d\n",
+-				prtd->stream_id);
+-			return ret;
+-		}
++		if (ret < 0)
++			dev_err(dev, "Failed to unmap memory regions for q6asm stream %d (%d)\n",
++				prtd->stream_id, ret);
+ 
+ 		q6routing_stream_close(soc_prtd->dai_link->id,
+ 					 substream->stream);
+-		prtd->state = Q6ASM_STREAM_STOPPED;
+ 	}
+ 
+ 	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
+@@ -249,10 +339,27 @@
+ 				       prtd->periods);
+ 
+ 	if (ret < 0) {
++		/*
++		 * SM-T733: a previous MEM_UNMAP may have been lost (timeout), so
++		 * the DSP still holds the old mapping and rejects a new one.
++		 * Drop it once and retry before giving up.
++		 */
++		dev_warn(dev, "map failed (%d), unmapping stale regions and retrying\n", ret);
++		q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
++		ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
++					       prtd->phys,
++					       (prtd->pcm_size / prtd->periods),
++					       prtd->periods);
++	}
++	if (ret < 0) {
+ 		dev_err(dev, "Audio Start: Buffer Allocation failed rc = %d\n",
+ 							ret);
+ 		return -ENOMEM;
+ 	}
++	prtd->mapped_pcm_count = prtd->pcm_count;
++	prtd->mapped_periods = prtd->periods;
++	prtd->queue_ptr = 0;
++	prtd->stopped = false;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+ 		ret = q6asm_open_write(prtd->audio_client, prtd->stream_id,
+@@ -311,25 +418,9 @@
+ 
+ static int q6asm_dai_ack(struct snd_soc_component *component, struct snd_pcm_substream *substream)
+ {
+-	struct snd_pcm_runtime *runtime = substream->runtime;
+-	struct q6asm_dai_rtd *prtd = runtime->private_data;
+-	int i, ret = 0, avail_periods;
+-
+-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && prtd->state == Q6ASM_STREAM_RUNNING) {
+-		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
+-		for (i = 0; i < avail_periods; i++) {
+-			ret = q6asm_write_async(prtd->audio_client, prtd->stream_id,
+-					   prtd->pcm_count, 0, 0, 0);
+-
+-			if (ret < 0) {
+-				dev_err(component->dev, "Error queuing playback buffer %d\n", ret);
+-				return ret;
+-			}
+-			prtd->queue_ptr += runtime->period_size;
+-		}
+-	}
+-
+-	return ret;
++	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
++		return 0;
++	return q6asm_dai_queue_playback(component->dev, substream);
+ }
+ 
+ static int q6asm_dai_trigger(struct snd_soc_component *component,
+@@ -347,8 +438,32 @@
+ 				       0, 0, 0);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+-		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+-				       CMD_EOS);
++		/*
++		 * Pause instead of EOS for playback (same fix as the SM-T733 5.4
++		 * msm-pcm-q6-v2 patch). With EOS the DSP keeps draining and rejects
++		 * new buffers, so PipeWire's quick STOP/START cycles (idle pauses,
++		 * xrun recovery) end in "Error queuing playback buffer -16" and an
++		 * AFE port that never closes. The next prepare() closes and reopens
++		 * the stream, discarding whatever the paused DSP still held.
++		 */
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++			unsigned long flags;
++
++			/*
++			 * SM-T733: pause, then flush so the DSP drops what it holds
++			 * and the pipeline is idle for any later close; returned
++			 * buffers must not be re-queued until the next prepare.
++			 */
++			spin_lock_irqsave(&prtd->lock, flags);
++			prtd->stopped = true;
++			spin_unlock_irqrestore(&prtd->lock, flags);
++			cancel_delayed_work(&prtd->retry_work);
++			ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
++			if (!ret)
++				ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_FLUSH);
++		} else {
++			ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_EOS);
++		}
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_SUSPEND:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+@@ -387,6 +502,8 @@
+ 	if (prtd == NULL)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&prtd->lock);
++	INIT_DELAYED_WORK(&prtd->retry_work, q6asm_dai_retry_work);
+ 	prtd->substream = substream;
+ 	prtd->audio_client = q6asm_audio_client_alloc(dev,
+ 				(q6asm_cb)event_handler, prtd, stream_id,
+@@ -460,16 +577,36 @@
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct snd_soc_pcm_runtime *soc_prtd = snd_soc_substream_to_rtd(substream);
+ 	struct q6asm_dai_rtd *prtd = runtime->private_data;
++	struct audio_client *ac;
++	bool was_running;
++	unsigned long flags;
++
++	/*
++	 * SM-T733: stop the event handler and the retry work from queuing more
++	 * buffers before the stream is closed and the client freed (a late
++	 * WRITE_DONE used a freed client and killed the APR rx worker).
++	 */
++	spin_lock_irqsave(&prtd->lock, flags);
++	was_running = prtd->state == Q6ASM_STREAM_RUNNING;
++	prtd->state = Q6ASM_STREAM_STOPPED;
++	spin_unlock_irqrestore(&prtd->lock, flags);
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		cancel_delayed_work_sync(&prtd->retry_work);
+ 
+ 	if (prtd->audio_client) {
+-		if (prtd->state == Q6ASM_STREAM_RUNNING) {
++		if (was_running) {
++			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++				q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_FLUSH);
+ 			q6asm_cmd(prtd->audio_client, prtd->stream_id,
+ 				  CMD_CLOSE);
+ 			q6asm_unmap_memory_regions(substream->stream,
+ 					   prtd->audio_client);
+ 		}
+-		q6asm_audio_client_free(prtd->audio_client);
++		spin_lock_irqsave(&prtd->lock, flags);
++		ac = prtd->audio_client;
+ 		prtd->audio_client = NULL;
++		spin_unlock_irqrestore(&prtd->lock, flags);
++		q6asm_audio_client_free(ac);
+ 	}
+ 	q6routing_stream_close(soc_prtd->dai_link->id,
+ 						substream->stream);

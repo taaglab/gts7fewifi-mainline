@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * microSD (sdhc_2) from the saved stock SM-T733 DT: vdd = PM8350C L9
+ * (2.96 V), vdd-io = PM8350C L6 (1.8-2.96 V), cd-gpios TLMM 91 active low.
+ */
+&apps_rsc {
+    regulators-1 {
+        vreg_l6c_sd_io: ldo6 {
+            regulator-min-microvolt = <1800000>;
+            regulator-max-microvolt = <2960000>;
+            regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+        };
+        vreg_l9c_sd: ldo9 {
+            regulator-min-microvolt = <2960000>;
+            regulator-max-microvolt = <2960000>;
+            regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+        };
+    };
+};
+
+&sdhc_2 {
+    vmmc-supply = <&vreg_l9c_sd>;
+    vqmmc-supply = <&vreg_l6c_sd_io>;
+    /* microSD has no write-protect switch; the host WP input reads "protected". */
+    disable-wp;
+    status = "okay";
+};
+
+/* Stock sdc2_on / sdc2_off pin configuration (mainline Kodiak leaves it to the board). */
+&sdc2_clk { bias-disable; drive-strength = <16>; };
+&sdc2_cmd { bias-pull-up; drive-strength = <10>; };
+&sdc2_data { bias-pull-up; drive-strength = <10>; };
+&sdc2_clk_sleep { bias-disable; drive-strength = <2>; };
+&sdc2_cmd_sleep { bias-pull-up; drive-strength = <2>; };
+&sdc2_data_sleep { bias-pull-up; drive-strength = <2>; };

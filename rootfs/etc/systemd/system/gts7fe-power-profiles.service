@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Galaxy Tab S7 FE power profiles for GNOME
+After=dbus.service systemd-logind.service
+ConditionKernelVersion=>=7
+ConditionPathExists=/sys/firmware/devicetree/base/chosen/s7fe,uniloader-handoff
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.UPower.PowerProfiles
+ExecStart=/usr/local/sbin/gts7fe-power-profiles
+RuntimeDirectory=gts7fe-power-profiles
+RuntimeDirectoryPreserve=yes
+StateDirectory=gts7fe-power-profiles
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

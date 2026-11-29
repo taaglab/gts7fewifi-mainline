@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Boot FT8203 from RAM and expose diagnostic touch input
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /run/s7fe-diag-v16/touch-probe.sh

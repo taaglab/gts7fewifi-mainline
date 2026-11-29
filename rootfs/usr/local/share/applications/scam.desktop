@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SCAM
+GenericName=Camera
+Comment=Camera for the Tab S7 FE (mainline, libcamera): full-resolution photos, video with sound, zoom, colour controls
+Exec=scam
+Icon=scam
+Terminal=false
+Categories=AudioVideo;Video;Graphics;Photography;
+Keywords=camera;photo;picture;selfie;manual;focus;
+StartupNotify=true

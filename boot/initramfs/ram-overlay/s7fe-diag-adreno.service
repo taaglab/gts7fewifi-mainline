@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Start Adreno after the diagnostic Debian boot
+After=multi-user.target
+ConditionKernelCommandLine=msm.defer_gpu_probe=1
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /run/s7fe-diag-v16/adreno-start.sh
+TimeoutStartSec=15s
+RemainAfterExit=yes
