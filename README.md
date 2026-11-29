@@ -31,13 +31,14 @@ TWRP, then Anthony Karantonis's Debian 13 on the 5.4 kernel, then this mainline 
 | GPS, accelerometer, light sensor | Working |
 | Charging | 9 V USB PD with Samsung's limits |
 | Sleep | s2idle works; the SoC does not reach its deepest states |
-| USB-C | Device mode and USB 2.0 host (hub, flash drive, keyboard, mouse, gamepad with rumble tested) |
+| USB-C | Device and host mode (hub, flash drive, keyboard, mouse, gamepad with rumble tested) |
+| USB 3 | SuperSpeed (5 Gb/s) in both plug directions, device and host. See [docs/USB3.md](docs/USB3.md) for numbers, limits and untested cases |
 | microSD, volume keys, CPU frequency scaling | Working |
 
-Work in progress (not working yet): USB 3 speeds, video out, and a real panel (display) driver.
+Work in progress (not working yet): video out and a real panel (display) driver.
 
-Not tested: USB Ethernet with a cable (the adapter's network chip is detected), sleep with USB
-devices attached, overnight battery drain.
+Not tested: USB Ethernet with a cable (the adapter's network chip is detected), long sleeps with
+USB devices attached, overnight battery drain.
 
 ## Layout
 
@@ -62,6 +63,7 @@ devices attached, overnight battery drain.
 | Wacom W9021 digitizer (read-only) | patch 0002 |
 | GENI UART CTS and RX buffer changes | patch 0007 |
 | Backlight over a boot-loader-initialised DSI link, without a display driver | patch 0015 |
+| USB 3 plug orientation (PS5169 redriver) without an in-kernel Type-C port driver | patch 0016, `kernel/dts/usb3.dtsi` |
 | SM5714 USB PD, charging, OTG from userspace | `rootfs/usr/local/sbin/gts7fe-chargectl` |
 | Sensor-hub orientation through iio-sensor-proxy's D-Bus API | `rootfs/usr/local/lib/s7fe-sensors/` |
 | GPS from the Qualcomm modem to GeoClue | `rootfs/usr/local/sbin/s7fe-gnssd` |

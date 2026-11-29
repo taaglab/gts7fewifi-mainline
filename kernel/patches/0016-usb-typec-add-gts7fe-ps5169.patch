@@ -1,0 +1,300 @@
+Subject: [PATCH 16/16] usb: typec: add Galaxy Tab S7 FE plug orientation (PS5169)
+
+This board has no Type-C port driver in the kernel. Follow the port
+controller's plug-direction line and set the PS5169 USB 3 redriver and the
+QMP PHY to match.
+
+---
+diff --git a/drivers/usb/typec/mux/Kconfig b/drivers/usb/typec/mux/Kconfig
+--- a/drivers/usb/typec/mux/Kconfig
++++ b/drivers/usb/typec/mux/Kconfig
+@@ -95,4 +95,11 @@
+ 	  common USB Type-C connector.
+ 	  If compiled as a module, the module will be named wcd939x-usbss.
+ 
++config TYPEC_MUX_GTS7FE_PS5169
++	tristate "SM-T733 USB 3 plug orientation (PS5169 redriver)"
++	depends on I2C
++	help
++	  Follows the SM-T733 plug-direction line and sets the PS5169
++	  redriver and the QMP PHY to match.
++
+ endmenu
+diff --git a/drivers/usb/typec/mux/Makefile b/drivers/usb/typec/mux/Makefile
+--- a/drivers/usb/typec/mux/Makefile
++++ b/drivers/usb/typec/mux/Makefile
+@@ -10,3 +10,4 @@
+ obj-$(CONFIG_TYPEC_MUX_PTN36502)	+= ptn36502.o
+ obj-$(CONFIG_TYPEC_MUX_TUSB1046)	+= tusb1046.o
+ obj-$(CONFIG_TYPEC_MUX_WCD939X_USBSS)	+= wcd939x-usbss.o
++obj-$(CONFIG_TYPEC_MUX_GTS7FE_PS5169)	+= gts7fe_ps5169.o
+diff --git a/drivers/usb/typec/mux/gts7fe_ps5169.c b/drivers/usb/typec/mux/gts7fe_ps5169.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/usb/typec/mux/gts7fe_ps5169.c
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SM-T733: USB 3 plug orientation for the QMP PHY and the Parade PS5169
++ * redriver. There is no Type-C port driver on this board (the port controller
++ * is run from userspace), but the controller drives a plug-direction line to a
++ * SoC GPIO (stock "cc_dir" / "con_sel"). Follow that line.
++ *
++ * Redriver register values follow Samsung's GPL ps5169.c (WORK_MODE, then
++ * USB_ONLY_MODE). Register 0x04 stays at Samsung's host value in both roles.
++ *
++ * sysfs "orientation": write auto, normal or reverse; read shows the state.
++ */
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/usb/typec_mux.h>
++#include <linux/workqueue.h>
++
++#define REG_USB_DIR	0x04
++#define REG_CONFIG	0x40
++#define REG_RESET	0x9d
++#define REG_DP_PATH	0xa0
++#define REG_ID_LOW	0xac
++#define REG_ID_HIGH	0xad
++#define CFG_USB		0xc0
++#define CFG_FLIP	0x10
++#define DEBOUNCE_MS	30
++
++enum { FORCE_AUTO, FORCE_NORMAL, FORCE_REVERSE };
++static const char * const force_names[] = { "auto", "normal", "reverse" };
++
++struct gts7fe_ps5169 {
++	struct i2c_client *client;
++	struct gpio_desc *dir;
++	struct typec_switch *phy;
++	struct delayed_work work;
++	struct mutex lock;
++	int force;
++	int applied;	/* -1 unknown, 0 normal, 1 reverse */
++};
++
++static const u8 init_seq[][2] = {
++	{ 0x40, 0x80 }, { 0xa0, 0x02 }, { 0x8d, 0x01 }, { 0x90, 0x01 },
++	{ 0x51, 0x40 }, { 0x50, 0x20 }, { 0x54, 0x00 }, { 0x5d, 0x44 },
++	{ 0x55, 0x00 }, { 0x56, 0x00 }, { 0x57, 0x00 }, { 0x58, 0x00 },
++	{ 0x59, 0x00 }, { 0x5a, 0x00 }, { 0x5b, 0x00 }, { 0x5f, 0x00 },
++	{ 0x60, 0x00 }, { 0x61, 0x03 }, { 0x65, 0x40 }, { 0x66, 0x00 },
++	{ 0x67, 0x03 }, { 0x52, 0x20 }, { 0x5e, 0x06 }, { REG_USB_DIR, 0x00 },
++};
++
++static int ps_write(struct gts7fe_ps5169 *ps, u8 reg, u8 val)
++{
++	return i2c_smbus_write_byte_data(ps->client, reg, val);
++}
++
++static int ps_init(struct gts7fe_ps5169 *ps)
++{
++	int i, ret;
++
++	ret = ps_write(ps, REG_RESET, 0x80);
++	if (ret)
++		return ret;
++	usleep_range(10000, 11000);
++	ret = ps_write(ps, REG_RESET, 0x00);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(init_seq); i++) {
++		ret = ps_write(ps, init_seq[i][0], init_seq[i][1]);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++/* Call with ps->lock held. */
++static int ps_apply(struct gts7fe_ps5169 *ps)
++{
++	int reverse, ret;
++
++	if (ps->force == FORCE_AUTO)
++		reverse = gpiod_get_value_cansleep(ps->dir);
++	else
++		reverse = ps->force == FORCE_REVERSE;
++	if (reverse < 0)
++		return reverse;
++	if (reverse == ps->applied)
++		return 0;
++
++	/* Redriver output off while the PHY changes lanes. */
++	ret = ps_write(ps, REG_CONFIG, 0x80);
++	if (ret)
++		goto fail;
++	ret = typec_switch_set(ps->phy, reverse ? TYPEC_ORIENTATION_REVERSE :
++						   TYPEC_ORIENTATION_NORMAL);
++	if (ret)
++		goto fail;
++	ret = ps_write(ps, REG_CONFIG, CFG_USB | (reverse ? CFG_FLIP : 0));
++	if (!ret)
++		ret = ps_write(ps, REG_DP_PATH, 0x02);
++	if (!ret)
++		ret = ps_write(ps, REG_USB_DIR, 0x00);
++	if (ret)
++		goto fail;
++
++	ps->applied = reverse;
++	dev_info(&ps->client->dev, "orientation %s (%s)\n",
++		 reverse ? "reverse" : "normal", force_names[ps->force]);
++	return 0;
++fail:
++	ps->applied = -1;
++	dev_err(&ps->client->dev, "setting orientation failed: %d\n", ret);
++	return ret;
++}
++
++static void ps_work(struct work_struct *work)
++{
++	struct gts7fe_ps5169 *ps = container_of(work, struct gts7fe_ps5169, work.work);
++
++	mutex_lock(&ps->lock);
++	ps_apply(ps);
++	mutex_unlock(&ps->lock);
++}
++
++static irqreturn_t ps_irq(int irq, void *data)
++{
++	struct gts7fe_ps5169 *ps = data;
++
++	mod_delayed_work(system_freezable_wq, &ps->work, msecs_to_jiffies(DEBOUNCE_MS));
++	return IRQ_HANDLED;
++}
++
++static ssize_t orientation_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct gts7fe_ps5169 *ps = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "mode=%s applied=%s line=%d reg40=0x%02x\n",
++			  force_names[ps->force],
++			  ps->applied < 0 ? "unknown" : ps->applied ? "reverse" : "normal",
++			  gpiod_get_value_cansleep(ps->dir),
++			  i2c_smbus_read_byte_data(ps->client, REG_CONFIG));
++}
++
++static ssize_t orientation_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct gts7fe_ps5169 *ps = dev_get_drvdata(dev);
++	int mode = sysfs_match_string(force_names, buf);
++	int ret;
++
++	if (mode < 0)
++		return mode;
++	mutex_lock(&ps->lock);
++	ps->force = mode;
++	ret = ps_apply(ps);
++	mutex_unlock(&ps->lock);
++	return ret ?: count;
++}
++static DEVICE_ATTR_RW(orientation);
++
++static struct attribute *ps_attrs[] = { &dev_attr_orientation.attr, NULL };
++ATTRIBUTE_GROUPS(ps);
++
++static void ps_put_switch(void *data)
++{
++	typec_switch_put(data);
++}
++
++static int ps_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gts7fe_ps5169 *ps;
++	int id_high, id_low, ret;
++
++	ps = devm_kzalloc(dev, sizeof(*ps), GFP_KERNEL);
++	if (!ps)
++		return -ENOMEM;
++	ps->client = client;
++	ps->applied = -1;
++	mutex_init(&ps->lock);
++	INIT_DELAYED_WORK(&ps->work, ps_work);
++	i2c_set_clientdata(client, ps);
++
++	ps->dir = devm_gpiod_get(dev, "orientation", GPIOD_IN);
++	if (IS_ERR(ps->dir))
++		return dev_err_probe(dev, PTR_ERR(ps->dir), "no orientation line\n");
++
++	ps->phy = fwnode_typec_switch_get(dev_fwnode(dev));
++	if (IS_ERR(ps->phy))
++		return dev_err_probe(dev, PTR_ERR(ps->phy), "no PHY orientation switch\n");
++	if (!ps->phy)
++		return dev_err_probe(dev, -ENODEV, "PHY orientation switch not linked\n");
++	ret = devm_add_action_or_reset(dev, ps_put_switch, ps->phy);
++	if (ret)
++		return ret;
++
++	id_high = i2c_smbus_read_byte_data(client, REG_ID_HIGH);
++	id_low = i2c_smbus_read_byte_data(client, REG_ID_LOW);
++	if (id_high != 0x69 || id_low != 0x87)
++		return dev_err_probe(dev, -ENODEV, "unexpected chip id %d/%d\n",
++				     id_high, id_low);
++
++	ret = ps_init(ps);
++	if (ret)
++		return dev_err_probe(dev, ret, "init failed\n");
++	mutex_lock(&ps->lock);
++	ret = ps_apply(ps);
++	mutex_unlock(&ps->lock);
++	if (ret)
++		return ret;
++
++	return devm_request_threaded_irq(dev, gpiod_to_irq(ps->dir), NULL, ps_irq,
++					 IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
++					 IRQF_ONESHOT, "gts7fe-usb-orientation", ps);
++}
++
++static void ps_remove(struct i2c_client *client)
++{
++	struct gts7fe_ps5169 *ps = i2c_get_clientdata(client);
++
++	disable_irq(gpiod_to_irq(ps->dir));
++	cancel_delayed_work_sync(&ps->work);
++}
++
++static int ps_resume(struct device *dev)
++{
++	struct gts7fe_ps5169 *ps = dev_get_drvdata(dev);
++	int ret;
++
++	/* The chip may have lost its settings: program it again. */
++	mutex_lock(&ps->lock);
++	ps->applied = -1;
++	ret = ps_init(ps);
++	if (!ret)
++		ret = ps_apply(ps);
++	mutex_unlock(&ps->lock);
++	if (ret)
++		dev_err(dev, "resume failed: %d\n", ret);
++	return 0;
++}
++static DEFINE_SIMPLE_DEV_PM_OPS(ps_pm, NULL, ps_resume);
++
++static const struct of_device_id ps_of_match[] = {
++	{ .compatible = "samsung,gts7fe-ps5169" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ps_of_match);
++
++static struct i2c_driver ps_driver = {
++	.driver = {
++		.name = "gts7fe-ps5169",
++		.of_match_table = ps_of_match,
++		.dev_groups = ps_groups,
++		.pm = pm_sleep_ptr(&ps_pm),
++	},
++	.probe = ps_probe,
++	.remove = ps_remove,
++};
++module_i2c_driver(ps_driver);
++
++MODULE_DESCRIPTION("SM-T733 USB 3 orientation: PS5169 redriver and PHY");
++MODULE_LICENSE("GPL");

@@ -58,6 +58,7 @@ BOOST_5V1_900MA = 0x46                   # BSTCNTL1: bits 0-3 voltage, 6-7 curre
 OTG_FAULT = 0x04                         # STATUS3: boost overcurrent
 VBUS_OK = 0x01                           # STATUS1
 OTG_MIN_SOC = 15.0
+SOC_GRACE_S = 30.0   # a battery level may be this long out of date (just after sleep)
 MUIC_CNTL, MANUAL_SW = 0x05, 0x06
 BC12_OFF, SW_MANUAL, SW_USB = 0x02, 0x80, 0x09
 ROLE = "/sys/class/usb_role/a600000.usb-role-switch/role"
@@ -241,6 +242,7 @@ class Otg:
         self.on = self.blocked = False
         self.seen = 0
         self.why = None
+        self.soc_lost = None              # since when there is no battery level
 
     def note(self, text):
         if text != self.why:
@@ -285,6 +287,7 @@ class Otg:
             elif used:
                 self.pw(PD_CNTL2, self.pr(PD_CNTL2) & ~PD_DFP_SRC & 0xFF)
             self.blocked, self.seen, self.why = False, 0, None
+            self.soc_lost = None
             if used and cc & 0x07 == 0:
                 self.pw(CC_CNTL3, CC_OP_EN)
             self.dual_role(cc)           # e.g. started with a charger attached
@@ -292,10 +295,18 @@ class Otg:
         self.seen += 1
         if self.blocked or self.seen < 2:
             return False
+        # The power meter's reading is older than its limit right after sleep.
+        # Wait for a fresh one: keep a running boost, do not start a new one.
+        # Temperature and overcurrent are still acted on at once.
+        if soc is not None:
+            self.soc_lost = None
+        elif self.soc_lost is None:
+            self.soc_lost = time.monotonic()
+        waiting = soc is None and time.monotonic() - self.soc_lost < SOC_GRACE_S
         reason = None
-        if soc is None or temp_c is None:
+        if temp_c is None or (soc is None and not waiting):
             reason = "no battery reading"
-        elif soc < OTG_MIN_SOC:
+        elif soc is not None and soc < OTG_MIN_SOC:
             reason = f"battery below {OTG_MIN_SOC:g} %"
         elif temp_c >= HOT_C:
             reason = "battery too hot"
@@ -306,7 +317,7 @@ class Otg:
                 self.stop()
             self.blocked = True
             self.note(f"{reason}: boost off until the adapter is unplugged")
-        elif not self.on:
+        elif not self.on and not waiting:
             if self.cr(CHG_STATUS1) & VBUS_OK:
                 self.note("5 V already present on the port: boost stays off")
             else:

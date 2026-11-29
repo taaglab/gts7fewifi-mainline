@@ -13,6 +13,7 @@ gts7fe-sensord.service enabled
 gts7fe-smaps-gps.service static
 gts7fe-speakers.service enabled
 gts7fe-spen.service enabled
+gts7fe-usb3-bus.service enabled
 gts7fe-usbconsole.service enabled
 gts7fe-zram.service enabled
 s7fe-audio.service masked-runtime

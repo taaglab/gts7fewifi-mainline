@@ -7,6 +7,7 @@
 | GC5035 driver | ChromeOS driver, copyright Bitland Inc. and Google LLC |
 | W9021 packet handling | Samsung's GPL 5.4 kernel |
 | CS35L45 tuning values | Samsung's device tree and register maps |
+| PS5169 redriver register values (patch 0016) | Samsung's GPL 5.4 kernel (`ps5169.c`) |
 | Debian base and installer | Anthony Karantonis |
 | TWRP | Bush-cat |
 | Boot layout approach | https://github.com/kubierend/sm-x700-linux |

@@ -73,11 +73,44 @@ class OtgTests(unittest.TestCase):
         for soc, temp in ((14, 25), (80, 50), (None, 25), (80, None)):
             b = Board()
             b.plug(soc, temp)
-            b.otg.step(0x02, 80, 25)
-            self.assertFalse(b.boosting, (soc, temp))
+            if soc is not None:                           # unknown level: see below
+                b.otg.step(0x02, 80, 25)
+                self.assertFalse(b.boosting, (soc, temp))
             b.otg.step(0x00, 80, 25)
             b.plug()
             self.assertTrue(b.boosting)
+
+    def test_stale_battery_level_after_sleep_keeps_boost_for_a_while(self):
+        b = Board()
+        with mock.patch.object(c.time, "monotonic", lambda: now[0]):
+            now = [100.0]
+            b.plug()
+            for now[0] in (101.0, 101.0 + c.SOC_GRACE_S - 1):
+                b.otg.step(0x02, None, 25)
+                self.assertTrue(b.boosting)
+            b.otg.step(0x02, 80, 25)                      # fresh again: clock restarts
+            now[0] = 500.0
+            b.otg.step(0x02, None, 25)
+            self.assertTrue(b.boosting)
+            now[0] = 500.0 + c.SOC_GRACE_S
+            b.otg.step(0x02, None, 25)                    # missing too long
+            self.assertFalse(b.boosting)
+            b.otg.step(0x02, 80, 25)
+            self.assertFalse(b.boosting)                  # latched until unplugged
+
+    def test_plug_while_level_is_stale_waits_without_latching(self):
+        b = Board()
+        b.plug(soc=None)
+        self.assertFalse(b.boosting)
+        b.otg.step(0x02, 80, 25)
+        self.assertTrue(b.boosting)
+
+    def test_heat_and_low_level_still_act_at_once(self):
+        for soc, temp in ((None, 50), (None, None), (14, 25)):
+            b = Board()
+            b.plug()
+            b.otg.step(0x02, soc, temp)
+            self.assertFalse(b.boosting, (soc, temp))
 
     def test_overcurrent_latches_off(self):
         b = Board()

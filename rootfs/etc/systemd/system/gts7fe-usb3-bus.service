@@ -1,0 +1,13 @@
+[Unit]
+Description=SM-T733 mainline: start the USB 3 redriver bus (plug orientation)
+ConditionKernelVersion=>=7
+ConditionPathExists=/sys/bus/platform/devices/998000.i2c
+After=gts7fe-powerd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'test -e /sys/bus/platform/devices/998000.i2c/driver || { echo 1 > /sys/module/i2c_qcom_geni/parameters/allow_manual_probe && echo 998000.i2c > /sys/bus/platform/drivers/geni_i2c/bind; }'
+
+[Install]
+WantedBy=multi-user.target

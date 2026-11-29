@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * USB 3 SuperSpeed on the USB-C port.
+ *
+ * - QMP combo PHY on, for USB 3. Rails as in the stock device tree:
+ *   PM7325 L6 1.2 V and L1 0.912 V.
+ * - DWC3 limit raised to SuperSpeed; the PIPE clock comes from the PHY.
+ * - QUP0 SE6 I2C (gpio24/25) carries the Parade PS5169 redriver at 0x28. The bus
+ *   is manual-probe: gts7fe-usb3-bus.service binds it after boot. The driver then
+ *   follows the plug-direction line on gpio140 (high = reversed) and sets both
+ *   the redriver and the PHY.
+ */
+&apps_rsc {
+	regulators-0 {
+		usb_ss_core: ldo1 {
+			regulator-min-microvolt = <912000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&usb_1_qmpphy {
+	vdda-phy-supply = <&ufs_phy_1p2>;
+	vdda-pll-supply = <&usb_ss_core>;
+	status = "okay";
+};
+
+&usb_1 {
+	/delete-property/ qcom,select-utmi-as-pipe-clk;
+	maximum-speed = "super-speed";
+	phys = <&usb_1_hsphy>, <&usb_1_qmpphy QMP_USB43DP_USB3_PHY>;
+	phy-names = "usb2-phy", "usb3-phy";
+};
+
+&qup_i2c6_data_clk {
+	drive-strength = <2>;
+	bias-pull-up;
+};
+
+&i2c6 {
+	clock-frequency = <400000>;
+	samsung,manual-probe;
+	status = "okay";
+
+	redriver@28 {
+		compatible = "samsung,gts7fe-ps5169";
+		reg = <0x28>;
+		orientation-gpios = <&tlmm 140 GPIO_ACTIVE_HIGH>;
+
+		port {
+			gts7fe_redriver_in: endpoint {
+				remote-endpoint = <&usb_dp_qmpphy_out>;
+			};
+		};
+	};
+};
+
+&usb_dp_qmpphy_out {
+	remote-endpoint = <&gts7fe_redriver_in>;
+};
