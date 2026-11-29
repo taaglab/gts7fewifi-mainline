@@ -1,0 +1,226 @@
+Subject: [PATCH 15/15] backlight: add Galaxy Tab S7 FE panel backlight over bootloader DSI
+
+There is no panel driver: send DCS 0x51 through the DSI0 command FIFO that the
+boot loader left running, and expose a normal backlight device.
+
+---
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -529,6 +529,13 @@
+ 	  If you have a LCD backlight adjustable by LED class driver, say Y
+ 	  to enable this driver.
+ 
++config BACKLIGHT_GTS7FE_DSI
++	tristate "Galaxy Tab S7 FE panel backlight (no display driver)"
++	depends on OF && ARCH_QCOM && !DRM_MSM_DSI
++	help
++	  Brightness for the SM-T733 panel by sending DCS commands through the
++	  DSI controller the bootloader left running.
++
+ endif # BACKLIGHT_CLASS_DEVICE
+ 
+ endmenu
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -64,3 +64,4 @@
+ obj-$(CONFIG_BACKLIGHT_ARCXCNN) 	+= arcxcnn_bl.o
+ obj-$(CONFIG_BACKLIGHT_RAVE_SP)		+= rave-sp-backlight.o
+ obj-$(CONFIG_BACKLIGHT_LED)		+= led_bl.o
++obj-$(CONFIG_BACKLIGHT_GTS7FE_DSI)	+= gts7fe_dsi_bl.o
+diff --git a/drivers/video/backlight/gts7fe_dsi_bl.c b/drivers/video/backlight/gts7fe_dsi_bl.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/video/backlight/gts7fe_dsi_bl.c
+@@ -0,0 +1,190 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Galaxy Tab S7 FE Wi-Fi (SM-T733) panel backlight without a display driver.
++ *
++ * The bootloader leaves DSI0 running in video + command mode and simpledrm only
++ * draws into its framebuffer. This sends DCS 0x51 to the FT8203 panel through
++ * the DSI command FIFO (test pattern generator DMA FIFO), following Samsung's
++ * dsi_ctrl_hw_cmn_kickoff_fifo_command(). It assumes nothing else drives DSI0
++ * and that its clocks stay on; remove it once a real DSI driver exists.
++ */
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++
++#define DSI_HW_VERSION		0x000
++#define DSI_CTRL		0x004
++#define DSI_STATUS		0x008
++#define DSI_CMD_DMA_CTRL	0x03c
++#define DSI_DMA_LEN		0x04c
++#define DSI_TRIG_CTRL		0x084
++#define DSI_SW_TRIGGER		0x090
++#define DSI_INT_CTRL		0x110
++#define DSI_TPG_CTRL		0x15c
++#define DSI_TPG_INIT_VAL	0x17c
++#define DSI_TPG_FIFO_RESET	0x1ec
++
++#define DSI_VERSION_SM7325	0x20050000
++#define CTRL_ENABLE_VID_CMD	0x107
++#define INT_CMD_DMA_DONE	BIT(0)
++#define CMD_DMA_FROM_TPG_FIFO	BIT(28)
++#define TPG_DMA_FIFO_MODE	(BIT(1) | BIT(2) | (3 << 16))
++
++/*
++ * Android scale. Level 0 is never sent: Samsung also drops the panel boost
++ * enable there, which this kernel cannot restore.
++ */
++#define LEVEL_MIN	2
++#define LEVEL_DEFAULT	125
++#define LEVEL_MAX	255
++
++struct gts7fe_bl {
++	void __iomem *dsi;
++};
++
++/* Samsung ss_tft_pwm() for FT8203 TS124QDM. */
++static u32 gts7fe_bl_pwm(u32 level)
++{
++	if (level > 125)
++		return 1200 + (level - 125) * ((3231 - 1200) * 1024 / 130) / 1024;
++
++	return 32 + (level - 2) * ((1200 - 32) * 1024 / 123) / 1024;
++}
++
++static bool gts7fe_bl_dsi_ready(struct gts7fe_bl *bl)
++{
++	return readl(bl->dsi + DSI_HW_VERSION) == DSI_VERSION_SM7325 &&
++	       (readl(bl->dsi + DSI_CTRL) & CTRL_ENABLE_VID_CMD) == CTRL_ENABLE_VID_CMD &&
++	       (readl(bl->dsi + DSI_TRIG_CTRL) & 7) == 4 &&	/* software */
++	       !(readl(bl->dsi + DSI_STATUS) & 0x3) &&
++	       !readl(bl->dsi + DSI_TPG_CTRL);
++}
++
++static void gts7fe_bl_ack_dma_done(struct gts7fe_bl *bl)
++{
++	writel(readl(bl->dsi + DSI_INT_CTRL) | INT_CMD_DMA_DONE,
++	       bl->dsi + DSI_INT_CTRL);
++}
++
++static int gts7fe_bl_send(struct gts7fe_bl *bl, u32 level)
++{
++	u32 value = gts7fe_bl_pwm(level);
++	u32 old_dma_ctrl, status;
++	int ret;
++
++	if (!gts7fe_bl_dsi_ready(bl))
++		return -EBUSY;
++
++	old_dma_ctrl = readl(bl->dsi + DSI_CMD_DMA_CTRL);
++	gts7fe_bl_ack_dma_done(bl);
++
++	writel(TPG_DMA_FIFO_MODE, bl->dsi + DSI_TPG_CTRL);
++	/* DCS long write, 3 bytes (51 b1 b2), last packet, padded with 0xff. */
++	writel(0xc0390003, bl->dsi + DSI_TPG_INIT_VAL);
++	writel(0xff000051 | ((value >> 4) & 0xff) << 8 | (value & 0xf) << 16,
++	       bl->dsi + DSI_TPG_INIT_VAL);
++	writel(old_dma_ctrl | CMD_DMA_FROM_TPG_FIFO, bl->dsi + DSI_CMD_DMA_CTRL);
++	writel(8, bl->dsi + DSI_DMA_LEN);
++	writel(1, bl->dsi + DSI_SW_TRIGGER);
++
++	ret = readl_poll_timeout(bl->dsi + DSI_INT_CTRL, status,
++				 status & INT_CMD_DMA_DONE, 1000, 200000);
++	usleep_range(20000, 22000);
++
++	gts7fe_bl_ack_dma_done(bl);
++	writel(0, bl->dsi + DSI_TPG_CTRL);
++	writel(1, bl->dsi + DSI_TPG_FIFO_RESET);
++	usleep_range(1000, 2000);
++	writel(0, bl->dsi + DSI_TPG_FIFO_RESET);
++	writel(old_dma_ctrl, bl->dsi + DSI_CMD_DMA_CTRL);
++
++	return ret;
++}
++
++/* Calls are serialised by the backlight core's update_lock. */
++static int gts7fe_bl_update_status(struct backlight_device *bd)
++{
++	u32 level = max(bd->props.brightness, LEVEL_MIN);
++
++	/* "Blank" means dimmest, for screen-off without losing the user level. */
++	if (backlight_is_blank(bd))
++		level = LEVEL_MIN;
++
++	return gts7fe_bl_send(bl_get_data(bd), level);
++}
++
++static const struct backlight_ops gts7fe_bl_ops = {
++	.update_status = gts7fe_bl_update_status,
++};
++
++static void gts7fe_bl_unmap(void *addr)
++{
++	iounmap(addr);
++}
++
++static int gts7fe_bl_probe(struct platform_device *pdev)
++{
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_PLATFORM,
++		.scale = BACKLIGHT_SCALE_NON_LINEAR,
++		.max_brightness = LEVEL_MAX,
++		/* The panel cannot be read back; this is Samsung's default. */
++		.brightness = LEVEL_DEFAULT,
++	};
++	struct device *dev = &pdev->dev;
++	struct backlight_device *bd;
++	struct device_node *np;
++	struct gts7fe_bl *bl;
++	int ret;
++
++	bl = devm_kzalloc(dev, sizeof(*bl), GFP_KERNEL);
++	if (!bl)
++		return -ENOMEM;
++
++	np = of_parse_phandle(dev->of_node, "samsung,dsi-controller", 0);
++	if (!np)
++		return dev_err_probe(dev, -ENODEV, "no DSI controller\n");
++
++	/* Map without claiming: a real DSI driver would own this region. */
++	bl->dsi = of_iomap(np, 0);
++	of_node_put(np);
++	if (!bl->dsi)
++		return -ENOMEM;
++
++	ret = devm_add_action_or_reset(dev, gts7fe_bl_unmap, bl->dsi);
++	if (ret)
++		return ret;
++
++	if (!gts7fe_bl_dsi_ready(bl))
++		return dev_err_probe(dev, -ENODEV,
++				     "DSI is not in the expected bootloader state\n");
++
++	/* No command is sent here; the picture stays as the bootloader left it. */
++	bd = devm_backlight_device_register(dev, "gts7fe-panel", dev, bl,
++					    &gts7fe_bl_ops, &props);
++
++	return PTR_ERR_OR_ZERO(bd);
++}
++
++static const struct of_device_id gts7fe_bl_of_match[] = {
++	{ .compatible = "samsung,gts7fe-dsi-backlight" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gts7fe_bl_of_match);
++
++static struct platform_driver gts7fe_bl_driver = {
++	.probe = gts7fe_bl_probe,
++	.driver = {
++		.name = "gts7fe-dsi-backlight",
++		.of_match_table = gts7fe_bl_of_match,
++	},
++};
++module_platform_driver(gts7fe_bl_driver);
++
++MODULE_DESCRIPTION("SM-T733 panel backlight over a bootloader-initialised DSI link");
++MODULE_LICENSE("GPL");

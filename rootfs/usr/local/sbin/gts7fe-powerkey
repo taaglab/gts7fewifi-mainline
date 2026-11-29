@@ -13,10 +13,10 @@ and temperature service cannot run while suspended; when the kernel has no
 suspend support; when something holds a logind "block" sleep inhibitor; or
 while /etc/gts7fe-nosleep exists.
 
-The backlight is set with DCS 0x51 through DSI0's command FIFO, because no
-display driver owns the panel (simpledrm). Samsung's driver also drops
-panel_boost_en at level 0 to protect the boost IC; re-enabling it needs I2C
-that this kernel's device tree disables, so we never go to level 0.
+The backlight is dimmed through /sys/class/backlight/gts7fe-panel (bl_power).
+Without that device (older kernel) DCS 0x51 is sent through /dev/mem instead.
+Either way the level never goes to 0: Samsung's driver also drops panel_boost_en
+there, and re-enabling it needs I2C that this kernel's device tree disables.
 
 --test-alarm N : also arm the RTC for N seconds and treat it as a user wake.
 """
@@ -113,6 +113,18 @@ class Panel:
             time.sleep(0.001)
             self.wr(self.TPG_FIFO_RESET, 0)
             self.wr(self.CMD_DMA_CTRL, old)
+
+class KernelBacklight:
+    """The panel backlight device (kernel patch 0015). Screen off uses bl_power,
+    so the brightness the user chose is never overwritten."""
+    PATH = Path('/sys/class/backlight/gts7fe-panel')
+
+    def set(self, level):
+        blank = 4 if level == LEVEL_OFF else 0      # FB_BLANK_POWERDOWN / UNBLANK
+        try:
+            (self.PATH / 'bl_power').write_text(str(blank))
+        except OSError as e:
+            raise RuntimeError(f'backlight: {e}') from e
 
 # --- Desktop and CPU profile -------------------------------------------------
 
@@ -332,7 +344,7 @@ def read_events(fd):
 
 class Screen:
     def __init__(self):
-        self.panel = Panel()
+        self.panel = KernelBacklight() if KernelBacklight.PATH.exists() else Panel()
         self.off = False
         self.muted = {}     # node -> (fd, 'mouse' / 'keyboard' / None)
         self.pressed = {}   # (fd, button) -> time

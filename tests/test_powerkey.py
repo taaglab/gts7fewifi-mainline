@@ -16,3 +16,10 @@ s = pk.Screen(); s.turn_off(); assert s.off and pk.STATE.exists()
 s.turn_on(); assert not s.off and not pk.STATE.exists()
 assert calls == [('level', 2), ('mutter', 3), ('profile', 'power-saver'), ('profile', 'balanced'), ('mutter', 0), ('level', 125)], calls
 print('offline checks pass')
+
+d = pk.Path('bl'); d.mkdir(exist_ok=True); (d / 'bl_power').write_text('0')
+pk.KernelBacklight.PATH = d
+s = pk.Screen(); assert isinstance(s.panel, pk.KernelBacklight)
+s.turn_off(); assert (d / 'bl_power').read_text() == '4'
+s.turn_on(); assert (d / 'bl_power').read_text() == '0'
+print('kernel backlight checks pass')

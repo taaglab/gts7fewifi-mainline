@@ -1,7 +1,0 @@
-{
-  "uuid": "s7fe-brightness@local",
-  "name": "S7 FE Brightness",
-  "description": "Software screen brightness slider in Quick Settings (no kernel backlight device exists on this mainline build).",
-  "shell-version": ["48"],
-  "version": 1
-}

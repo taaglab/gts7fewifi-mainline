@@ -15,3 +15,11 @@
 &framebuffer0 {
     panel = <&s7fe_panel>;
 };
+
+// Brightness over the DSI link the boot loader left running (patch 0015).
+/ {
+    backlight {
+        compatible = "samsung,gts7fe-dsi-backlight";
+        samsung,dsi-controller = <&mdss_dsi>;
+    };
+};

@@ -12,3 +12,4 @@
 0012-drm-msm-defer-gpu-probe.patch
 0013-DIAG-msm-devfreq-logging.patch
 0014-DIAG-serial-qcom-geni-uart5.patch
+0015-backlight-add-gts7fe-dsi.patch

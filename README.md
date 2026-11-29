@@ -23,7 +23,7 @@ TWRP, then Anthony Karantonis's Debian 13 on the 5.4 kernel, then this mainline 
 | Part | State |
 |---|---|
 | Display | GNOME on the boot loader's framebuffer (simpledrm) with Adreno acceleration; auto-rotate |
-| Brightness | Software dimming only; the backlight can be switched off. No panel driver |
+| Brightness | Hardware backlight through GNOME's slider; the level survives screen off and reboot. Automatic brightness and sleep with the new power-button script not yet tested |
 | Touch, S Pen | Working |
 | Wi-Fi, Bluetooth | Working (WCN6750). Mouse can wake from sleep |
 | Speakers, microphone | Working, 16-bit |
@@ -34,7 +34,7 @@ TWRP, then Anthony Karantonis's Debian 13 on the 5.4 kernel, then this mainline 
 | USB-C | Device mode and USB 2.0 host (hub, flash drive, keyboard, mouse, gamepad with rumble tested) |
 | microSD, volume keys, CPU frequency scaling | Working |
 
-Work in progress (not working yet): USB 3 speeds, video out, and a real panel/backlight driver.
+Work in progress (not working yet): USB 3 speeds, video out, and a real panel (display) driver.
 
 Not tested: USB Ethernet with a cable (the adapter's network chip is detected), sleep with USB
 devices attached, overnight battery drain.
@@ -61,6 +61,7 @@ devices attached, overnight battery drain.
 | GalaxyCore GC5035 sensor on 7.3 | patch 0001 |
 | Wacom W9021 digitizer (read-only) | patch 0002 |
 | GENI UART CTS and RX buffer changes | patch 0007 |
+| Backlight over a boot-loader-initialised DSI link, without a display driver | patch 0015 |
 | SM5714 USB PD, charging, OTG from userspace | `rootfs/usr/local/sbin/gts7fe-chargectl` |
 | Sensor-hub orientation through iio-sensor-proxy's D-Bus API | `rootfs/usr/local/lib/s7fe-sensors/` |
 | GPS from the Qualcomm modem to GeoClue | `rootfs/usr/local/sbin/s7fe-gnssd` |
