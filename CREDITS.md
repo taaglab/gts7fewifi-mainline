@@ -28,3 +28,12 @@
   Samsung's RF settings. No device identifiers or location were seen. It is observed data, not code
   written here: it is included for interoperability and no licence is claimed or granted over it. The GPS service starts without the file;
   whether it still gets a fix without it has not been tested.
+
+## Native display driver credits (added 2026-12-05)
+
+- `kernel/patches/0018-drm-msm-dpu-dsc-round-up-active-width.patch` and
+  `kernel/patches/0020-drm-panel-add-ft8203-ts124qdm-wqxga.patch`: adapted from
+  `vishalbala-nps/linux` (`panel` branch) and `Marker284/samsung-gts7xllite-display-touch`,
+  updated for Linux 7.3.5 `MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT` and SM-T733 PWM backlight control.
+- `kernel/patches/0019-drm-msm-dsi-short-vblank-and-xfer-skip-clk-rate.patch`: adapted from
+  `VickytheWicked/omarchy-tab-s7fe` patches 0010 and 0011.
