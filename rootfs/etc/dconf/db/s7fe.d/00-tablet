@@ -13,4 +13,4 @@ sleep-inactive-battery-type='nothing'
 [org/gnome/desktop/peripherals/touchscreens/0000:0000]
 output=['QCM', '0x0001', '0x00000001']
 [org/gnome/shell]
-enabled-extensions=['s7fe-tablet-keyboard@local']
+enabled-extensions=['s7fe-tablet-keyboard@local', 's7fe-power-modes@s7fe.local']

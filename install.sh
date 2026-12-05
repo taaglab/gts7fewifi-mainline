@@ -65,5 +65,6 @@ for unit in gts7fe-adsp.service gts7fe-audio-mic.service gts7fe-gnssd.service gt
     systemctl enable "$unit" || echo "could not enable $unit"
 done
 udevadm control --reload
+command -v dconf >/dev/null && dconf update || echo "NOTE: dconf not found; run 'dconf update' later so the /etc/dconf defaults (including the Power Mode extension) apply"
 systemd-hwdb update
 echo "Done. Set COUNTRY in /etc/default/gts7fe-regdom, then reboot."

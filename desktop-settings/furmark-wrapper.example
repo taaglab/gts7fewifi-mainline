@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Example launcher placed beside FurMark 2 (as `furmark`, with the real binary renamed furmark.bin).
+# FurMark itself is Geeks3D software and is not part of this repository.
+# S7 FE: FurMark GUI draws on CPU, but the stress test itself must run on the
+# patched Turnip driver. Restore the shared app profile, plus the GLX readback
+# shim (~/s7fe-gpu/s7fe-glx-readback.so) so GPU frames are visible: Zink's X11
+# present path shows only black on this tablet.
+# Original binary: furmark.bin. Undo: mv furmark.bin furmark
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
+: "${WAYLAND_DISPLAY:=wayland-0}"; export WAYLAND_DISPLAY
+. /etc/s7fe/app-gpu.env
+# The readback shim is only for the 5.4 Zink/KGSL stack. On mainline (native
+# freedreno + DRI3) it is not needed and costs ~30% FPS (measured 5 -> 7 FPS at
+# 1280x800), so load it on 5.4.* kernels only. Force it with S7FE_FURMARK_SHIM=1.
+SHIM="$HOME/s7fe-gpu/s7fe-glx-readback.so"
+case "$(uname -r)" in 5.4.*) USE_SHIM=1 ;; *) USE_SHIM="${S7FE_FURMARK_SHIM:-0}" ;; esac
+[ "$USE_SHIM" = 1 ] && [ -r "$SHIM" ] && export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$SHIM"
+LOG="${HOME:-/tmp}/s7fe-gpu/furmark-test-last.log"
+{ echo "started $(date) args: $*"; env | grep -E '^(VK_DRIVER_FILES|TU_S7FE|GALLIUM_DRIVER|LIBGL_ALWAYS_SOFTWARE|LD_PRELOAD)='; } > "$LOG" 2>/dev/null
+cd "$(dirname "$0")" || exit 1
+exec ./furmark.bin "$@"
