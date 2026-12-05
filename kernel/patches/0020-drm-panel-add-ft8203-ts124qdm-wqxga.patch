@@ -1,0 +1,814 @@
+From 5afe8d36a7fb9dccc2c068a1a5a4befe7fd8b07c Mon Sep 17 00:00:00 2001
+From: TAAGLAB <taaglab@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:27:29 -0700
+Subject: [PATCH] drm/panel: add FocalTech FT8203 BOE TS124QDM WQXGA 1600x2560
+ DSC panel driver
+
+Adds native MIPI-DSI video-mode DSC 1.1 panel support for the 12.4-inch
+BOE TS124QDM panel used on the Samsung Galaxy Tab S7 FE (SM-T733):
+- Uses Linux 7.3.5 MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT (2 slices/pkt)
+- Disables DSC block prediction by default (block_pred=0)
+- Keeps panel powered across compositor handovers (keep_powered=1)
+- Enables WRCTRLD PWM control (0x53 0x24) and CABC UI (0x55 0x01)
+- Implements Samsung ss_tft_pwm 12-bit LP-mode DCS backlight (2..255)
+
+Adapted from vishalbala-nps/linux, Marker284/samsung-gts7xllite-display-touch,
+and VickytheWicked/omarchy-tab-s7fe.
+---
+ drivers/gpu/drm/panel/Kconfig                 |  11 +
+ drivers/gpu/drm/panel/Makefile                |   1 +
+ .../drm/panel/panel-ft8203-ts124qdm-wqxga.c   | 752 ++++++++++++++++++
+ 3 files changed, 764 insertions(+)
+ create mode 100644 drivers/gpu/drm/panel/panel-ft8203-ts124qdm-wqxga.c
+
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index cbdf7b8f7..803b79074 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -1415,4 +1415,15 @@ config DRM_PANEL_XINPENG_XPP055C272
+ 	  Say Y here if you want to enable support for the Xinpeng
+ 	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
+ 	  system interfaces.
++config DRM_PANEL_FT8203_TS124QDM_WQXGA
++	tristate "FocalTech FT8203 TS124QDM WQXGA 1600x2560 DSI panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	select DRM_DISPLAY_DSC_HELPER
++	help
++	  Say Y here to enable support for the BOE TS124QDM 12.4-inch
++	  1600x2560 WQXGA DSC video-mode panel with FocalTech FT8203 DDIC
++	  used on the Samsung Galaxy Tab S7 FE (SM-T733 / SM-T735).
++
+ endmenu
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3b523cf37..da41d55a0 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -137,3 +137,4 @@ obj-$(CONFIG_DRM_PANEL_VISIONOX_VTDR6130) += panel-visionox-vtdr6130.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
+ obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
++obj-$(CONFIG_DRM_PANEL_FT8203_TS124QDM_WQXGA) += panel-ft8203-ts124qdm-wqxga.o
+diff --git a/drivers/gpu/drm/panel/panel-ft8203-ts124qdm-wqxga.c b/drivers/gpu/drm/panel/panel-ft8203-ts124qdm-wqxga.c
+new file mode 100644
+index 000000000..a94f9bde1
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-ft8203-ts124qdm-wqxga.c
+@@ -0,0 +1,752 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Copyright (c) 2026 FIXME
++// Generated with linux-mdss-dsi-panel-driver-generator from vendor device tree:
++//   Copyright (c) 2013, The Linux Foundation. All rights reserved. (FIXME)
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++#include <drm/display/drm_dsc.h>
++
++/*
++ * DSC in DSI video mode is the least exercised path in msm; allow turning it off
++ * from the kernel command line so the uncompressed link (1.67 Gbps per lane,
++ * within the 10nm PHY's limits) can be tried without a rebuild.
++ */
++static bool no_dsc;
++module_param(no_dsc, bool, 0644);
++MODULE_PARM_DESC(no_dsc, "disable DSC and drive the panel uncompressed");
++
++/*
++ * Traffic mode. Burst only makes sense when the link runs faster than the
++ * pixel stream needs: with DSC it does (676 vs ~557 Mbps per lane), but
++ * uncompressed the link rate equals the pixel rate exactly, so there is no
++ * headroom to burst into and the picture breaks up.
++ */
++static int traffic = 2;		/* 0 = sync event, 1 = sync pulse, 2 = burst */
++module_param(traffic, int, 0644);
++MODULE_PARM_DESC(traffic, "DSI traffic mode: 0=sync event, 1=sync pulse, 2=burst");
++
++/*
++ * The stock device tree sets qcom,mdss-dsc-slice-per-pkt = <2>: both slices of
++ * a line travel in one DSI packet. msm only grew support for that recently, so
++ * keep it switchable while we confirm which the DDIC accepts.
++ */
++static int slice_per_pkt = 2;
++module_param(slice_per_pkt, int, 0644);
++MODULE_PARM_DESC(slice_per_pkt, "DSC slices per DSI packet (stock uses 2)");
++
++static bool block_pred;
++module_param(block_pred, bool, 0444);
++MODULE_PARM_DESC(block_pred, "DSC block prediction (default off, corrupts output when on)");
++
++static bool keep_powered = true;
++module_param(keep_powered, bool, 0644);
++MODULE_PARM_DESC(keep_powered, "never power the panel down once it is on");
++
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++#include <video/mipi_display.h>
++
++struct ft8203_ts124qdm_wqxga {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct regulator_bulk_data supplies[3];
++	struct drm_dsc_config dsc;
++	struct gpio_desc *reset_gpio;
++	bool prepared;
++};
++
++static inline
++struct ft8203_ts124qdm_wqxga *to_ft8203_ts124qdm_wqxga(struct drm_panel *panel)
++{
++	return container_of(panel, struct ft8203_ts124qdm_wqxga, panel);
++}
++
++#define dsi_dcs_write_seq(dsi, seq...) do {				\
++		static const u8 d[] = { seq };				\
++		int ret;						\
++		ret = mipi_dsi_dcs_write_buffer(dsi, d, ARRAY_SIZE(d));	\
++		if (ret < 0)						\
++			return ret;					\
++	} while (0)
++
++static void ft8203_ts124qdm_wqxga_reset(struct ft8203_ts124qdm_wqxga *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	usleep_range(4000, 5000);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	usleep_range(12000, 13000);
++}
++
++static int ft8203_ts124qdm_wqxga_on(struct ft8203_ts124qdm_wqxga *ctx)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi;
++	struct device *dev = &dsi->dev;
++	int ret;
++
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xff, 0x82, 0x01, 0x01);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xff, 0x82, 0x01);
++	dsi_dcs_write_seq(dsi, 0x00, 0x93);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x16);
++	dsi_dcs_write_seq(dsi, 0x00, 0x97);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x16);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9e);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9a);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x25);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9c);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x25);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb6);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x07, 0x07);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb8);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x1b, 0x1b);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xd8, 0xaa, 0xaa);
++	dsi_dcs_write_seq(dsi, 0x00, 0x82);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x95);
++	dsi_dcs_write_seq(dsi, 0x00, 0x83);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x07);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xe1,
++			  0x05, 0x0e, 0x23, 0x37, 0x42, 0x4f, 0x62, 0x70, 0x73,
++			  0x81, 0x83, 0x98, 0x6c, 0x59, 0x5a, 0x50);
++	dsi_dcs_write_seq(dsi, 0x00, 0x10);
++	dsi_dcs_write_seq(dsi, 0xe1,
++			  0x49, 0x3f, 0x32, 0x29, 0x22, 0x14, 0x06, 0x02);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xe2,
++			  0x05, 0x0e, 0x23, 0x37, 0x42, 0x4f, 0x62, 0x70, 0x73,
++			  0x81, 0x83, 0x98, 0x6c, 0x59, 0x5a, 0x50);
++	dsi_dcs_write_seq(dsi, 0x00, 0x10);
++	dsi_dcs_write_seq(dsi, 0xe2,
++			  0x49, 0x3f, 0x32, 0x29, 0x22, 0x14, 0x06, 0x02);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xa4, 0x8c);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xf3, 0x10);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa1);
++	dsi_dcs_write_seq(dsi, 0xb3, 0x06, 0x40);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa3);
++	dsi_dcs_write_seq(dsi, 0xb3, 0x0a, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa5);
++	dsi_dcs_write_seq(dsi, 0xb3, 0x00, 0x13);
++	dsi_dcs_write_seq(dsi, 0x00, 0xd0);
++	dsi_dcs_write_seq(dsi, 0xc1, 0xb0);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xcb, 0x3f, 0x33, 0x30, 0x3f, 0x30, 0x33, 0x30);
++	dsi_dcs_write_seq(dsi, 0x00, 0x87);
++	dsi_dcs_write_seq(dsi, 0xcb, 0x3f);
++	dsi_dcs_write_seq(dsi, 0x00, 0x88);
++	dsi_dcs_write_seq(dsi, 0xcb,
++			  0x00, 0x3f, 0x33, 0x33, 0x33, 0x30, 0x3f, 0x3f);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xcb, 0x00, 0x33, 0x33, 0x33, 0x30, 0x30, 0x3f);
++	dsi_dcs_write_seq(dsi, 0x00, 0x97);
++	dsi_dcs_write_seq(dsi, 0xcb, 0x33);
++	dsi_dcs_write_seq(dsi, 0x00, 0x98);
++	dsi_dcs_write_seq(dsi, 0xcb,
++			  0xd7, 0x14, 0x14, 0xd4, 0x14, 0x14, 0x14, 0xd7);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xcb,
++			  0x00, 0xfc, 0x14, 0x14, 0x14, 0x14, 0xeb, 0xd4);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa8);
++	dsi_dcs_write_seq(dsi, 0xcb,
++			  0x28, 0x14, 0x14, 0x14, 0x14, 0x14, 0xc0, 0x14);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xcb, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb7);
++	dsi_dcs_write_seq(dsi, 0xcb, 0xff);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb8);
++	dsi_dcs_write_seq(dsi, 0xcb,
++			  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xc0);
++	dsi_dcs_write_seq(dsi, 0xcb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xc7);
++	dsi_dcs_write_seq(dsi, 0xcb, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xd0);
++	dsi_dcs_write_seq(dsi, 0xcb,
++			  0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
++			  0x03);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xcc,
++			  0x38, 0x2d, 0x2d, 0x2d, 0x13, 0x13, 0x13, 0x07);
++	dsi_dcs_write_seq(dsi, 0x00, 0x88);
++	dsi_dcs_write_seq(dsi, 0xcc,
++			  0x08, 0x2c, 0x17, 0x2b, 0x2b, 0x01, 0x23, 0x23);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xcc, 0x11, 0x12, 0x0f, 0x10, 0x2c, 0x2c);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xcd,
++			  0x38, 0x2d, 0x2d, 0x2d, 0x13, 0x13, 0x13, 0x07);
++	dsi_dcs_write_seq(dsi, 0x00, 0x88);
++	dsi_dcs_write_seq(dsi, 0xcd,
++			  0x08, 0x2c, 0x17, 0x2b, 0x2b, 0x01, 0x23, 0x23);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xcd, 0x11, 0x12, 0x0f, 0x10, 0x2c, 0x2c);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xcc,
++			  0x38, 0x2d, 0x2d, 0x2d, 0x13, 0x13, 0x13, 0x08);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa8);
++	dsi_dcs_write_seq(dsi, 0xcc,
++			  0x07, 0x17, 0x2c, 0x2b, 0x2b, 0x01, 0x23, 0x23);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xcc, 0x10, 0x0f, 0x12, 0x11, 0x2c, 0x2c);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xcd,
++			  0x38, 0x2d, 0x2d, 0x2d, 0x13, 0x13, 0x13, 0x08);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa8);
++	dsi_dcs_write_seq(dsi, 0xcd,
++			  0x07, 0x17, 0x2c, 0x2b, 0x2b, 0x01, 0x23, 0x23);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xcd, 0x10, 0x0f, 0x12, 0x11, 0x2c, 0x2c);
++	dsi_dcs_write_seq(dsi, 0x00, 0x81);
++	dsi_dcs_write_seq(dsi, 0xc2, 0x40);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xc2, 0x84, 0x02, 0x58, 0x93);
++	dsi_dcs_write_seq(dsi, 0x00, 0x94);
++	dsi_dcs_write_seq(dsi, 0xc2, 0x83, 0x02, 0x58, 0x93);
++	dsi_dcs_write_seq(dsi, 0x00, 0xe0);
++	dsi_dcs_write_seq(dsi, 0xc2,
++			  0x8b, 0x09, 0x01, 0x61, 0x93, 0x00, 0x00, 0x03);
++	dsi_dcs_write_seq(dsi, 0x00, 0xe8);
++	dsi_dcs_write_seq(dsi, 0xc2,
++			  0x8a, 0x0a, 0x01, 0x61, 0x93, 0x00, 0x00, 0x03);
++	dsi_dcs_write_seq(dsi, 0x00, 0xf0);
++	dsi_dcs_write_seq(dsi, 0xc2,
++			  0x89, 0x07, 0x01, 0x61, 0x93, 0x00, 0x00, 0x03);
++	dsi_dcs_write_seq(dsi, 0x00, 0xf8);
++	dsi_dcs_write_seq(dsi, 0xc2,
++			  0x88, 0x08, 0x01, 0x61, 0x93, 0x00, 0x00, 0x03);
++	dsi_dcs_write_seq(dsi, 0x00, 0xe0);
++	dsi_dcs_write_seq(dsi, 0xc3, 0x36, 0x24, 0x00, 0xc2);
++	dsi_dcs_write_seq(dsi, 0x00, 0xe4);
++	dsi_dcs_write_seq(dsi, 0xc3, 0x35, 0x24, 0x00, 0x76);
++	dsi_dcs_write_seq(dsi, 0x00, 0xe8);
++	dsi_dcs_write_seq(dsi, 0xc3, 0x35, 0x24, 0x00, 0x76);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xc3, 0x01, 0xaa, 0x0a, 0x0f);
++	dsi_dcs_write_seq(dsi, 0x00, 0xfd);
++	dsi_dcs_write_seq(dsi, 0xcb, 0x82);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xc0, 0x00, 0x79, 0x00, 0x10, 0x00, 0x10);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xc0, 0x00, 0x79, 0x00, 0x10, 0x00, 0x10);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xc0, 0x00, 0xf0, 0x00, 0x10, 0x00, 0x10);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xc0, 0x00, 0x79, 0x00, 0x10, 0x10);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa3);
++	dsi_dcs_write_seq(dsi, 0xc1, 0x2d, 0x21, 0x04);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xce,
++			  0x01, 0x81, 0xff, 0xff, 0x00, 0x88, 0x00, 0xd0, 0x00,
++			  0x54, 0x00, 0x68);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xce,
++			  0x00, 0x87, 0x0e, 0x00, 0x00, 0x87, 0x80, 0xff, 0xff,
++			  0x00, 0x06, 0x00, 0x17, 0x0f);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xce, 0x00, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xce, 0x20, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xd1);
++	dsi_dcs_write_seq(dsi, 0xce, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xe1);
++	dsi_dcs_write_seq(dsi, 0xce, 0x09, 0x02, 0x30, 0x02, 0x30, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xf0);
++	dsi_dcs_write_seq(dsi, 0xce,
++			  0x80, 0x17, 0x0b, 0x01, 0x10, 0x01, 0xa0, 0x00, 0x20,
++			  0x25);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xcf, 0x00, 0x00, 0x46, 0x4a);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb5);
++	dsi_dcs_write_seq(dsi, 0xcf, 0x05, 0x05, 0x00, 0x04);
++	dsi_dcs_write_seq(dsi, 0x00, 0xc0);
++	dsi_dcs_write_seq(dsi, 0xcf, 0x09, 0x09, 0xec, 0xf0);
++	dsi_dcs_write_seq(dsi, 0x00, 0xc5);
++	dsi_dcs_write_seq(dsi, 0xcf, 0x00, 0x0a, 0x08, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xc4, 0x88);
++	dsi_dcs_write_seq(dsi, 0x00, 0x92);
++	dsi_dcs_write_seq(dsi, 0xc4, 0xc0);
++	dsi_dcs_write_seq(dsi, 0x00, 0xc5);
++	dsi_dcs_write_seq(dsi, 0xc3, 0x00, 0x00, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xd6);
++	dsi_dcs_write_seq(dsi, 0xc1, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xd0);
++	dsi_dcs_write_seq(dsi, 0xc1, 0x90);
++	dsi_dcs_write_seq(dsi, 0x00, 0xbf);
++	dsi_dcs_write_seq(dsi, 0xc0, 0x04);
++	dsi_dcs_write_seq(dsi, 0x00, 0xd5);
++	dsi_dcs_write_seq(dsi, 0xc0, 0xf1);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9f);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0x91);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x4c);
++	dsi_dcs_write_seq(dsi, 0x00, 0xd7);
++	dsi_dcs_write_seq(dsi, 0xce, 0x01);
++	dsi_dcs_write_seq(dsi, 0x00, 0x94);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x46);
++	dsi_dcs_write_seq(dsi, 0x00, 0x98);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x64);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9b);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x65);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9d);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x65);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9a);
++	dsi_dcs_write_seq(dsi, 0xcf, 0xff);
++	dsi_dcs_write_seq(dsi, 0x00, 0x82);
++	dsi_dcs_write_seq(dsi, 0xa5, 0x01);
++	dsi_dcs_write_seq(dsi, 0x00, 0x8c);
++	dsi_dcs_write_seq(dsi, 0xcf, 0x40, 0x40);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa2);
++	dsi_dcs_write_seq(dsi, 0xf5, 0x1f);
++	dsi_dcs_write_seq(dsi, 0x00, 0xc1);
++	dsi_dcs_write_seq(dsi, 0xc0, 0x11);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9a);
++	dsi_dcs_write_seq(dsi, 0xf5, 0x3f);
++	dsi_dcs_write_seq(dsi, 0x00, 0x9c);
++	dsi_dcs_write_seq(dsi, 0xf5, 0x1e);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb6);
++	dsi_dcs_write_seq(dsi, 0xc0, 0x02);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xca, 0x09, 0x09, 0x04);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb4);
++	dsi_dcs_write_seq(dsi, 0xca, 0x03);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xca,
++			  0xf0, 0xd9, 0xc8, 0xba, 0xaf, 0xa6, 0x9e, 0x98, 0x92,
++			  0x8d, 0x88, 0x84);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xca, 0xfb, 0xff, 0x33);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xca, 0x06);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0x00, 0x04, 0x08, 0x0c, 0x00, 0x10, 0x14, 0x18, 0x1c,
++			  0x40, 0x20, 0x28, 0x30, 0x38, 0x01);
++	dsi_dcs_write_seq(dsi, 0x00, 0x10);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0x40, 0x48, 0x4f, 0x57, 0xf0, 0x5f, 0x67, 0x6f, 0x77,
++			  0xff, 0x7f, 0x87, 0x8f, 0x97, 0xff);
++	dsi_dcs_write_seq(dsi, 0x00, 0x20);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0x9f, 0xa7, 0xaf, 0xb7, 0xff, 0xbf, 0xc7, 0xcf, 0xd7,
++			  0xaf, 0xdf, 0xe7, 0xee, 0xf6, 0xfa);
++	dsi_dcs_write_seq(dsi, 0x00, 0x30);
++	dsi_dcs_write_seq(dsi, 0xec, 0xfa, 0xfc, 0xfd, 0x3f);
++	dsi_dcs_write_seq(dsi, 0x00, 0x40);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0x00, 0x04, 0x08, 0x0c, 0x00, 0x10, 0x14, 0x18, 0x1c,
++			  0x00, 0x20, 0x28, 0x30, 0x38, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0x50);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0x40, 0x48, 0x50, 0x58, 0x00, 0x60, 0x68, 0x70, 0x78,
++			  0x00, 0x80, 0x88, 0x90, 0x98, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0x60);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0xa0, 0xa8, 0xb0, 0xb8, 0x00, 0xc0, 0xc8, 0xd0, 0xd8,
++			  0x00, 0xe0, 0xe8, 0xf0, 0xf8, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0x70);
++	dsi_dcs_write_seq(dsi, 0xec, 0xfc, 0xfe, 0xff, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0x00, 0x03, 0x07, 0x0b, 0x6c, 0x0f, 0x13, 0x16, 0x1a,
++			  0xb1, 0x1e, 0x26, 0x2e, 0x35, 0xc5);
++	dsi_dcs_write_seq(dsi, 0x00, 0x90);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0x3d, 0x45, 0x4d, 0x54, 0x86, 0x5c, 0x64, 0x6b, 0x73,
++			  0x61, 0x7b, 0x82, 0x8a, 0x91, 0xd8);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa0);
++	dsi_dcs_write_seq(dsi, 0xec,
++			  0x99, 0xa1, 0xa8, 0xb0, 0x72, 0xb8, 0xbf, 0xc7, 0xcf,
++			  0x6c, 0xd7, 0xde, 0xe7, 0xee, 0xcc);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xec, 0xf2, 0xf4, 0xf5, 0x2b);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb0);
++	dsi_dcs_write_seq(dsi, 0xb4,
++			  0x00, 0x28, 0x02, 0x00, 0x04, 0x9f, 0x00, 0x0b, 0x02,
++			  0x77, 0x01, 0xb1, 0x10, 0xd0);
++	dsi_dcs_write_seq(dsi, 0x00, 0xbe);
++	dsi_dcs_write_seq(dsi, 0xb4, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0x00, 0xd5);
++	dsi_dcs_write_seq(dsi, 0xc1, 0x80);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xb0, 0x92);
++	dsi_dcs_write_seq(dsi, 0x1c, 0x01);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa4);
++	dsi_dcs_write_seq(dsi, 0xf3, 0x0b);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xfa, 0x02);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa8);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x09);
++	dsi_dcs_write_seq(dsi, 0x00, 0xcb);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x01);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb6);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x07, 0x07);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb8);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x1b, 0x1b);
++	dsi_dcs_write_seq(dsi, 0x00, 0x91);
++	dsi_dcs_write_seq(dsi, 0xa5, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb2);
++	dsi_dcs_write_seq(dsi, 0xce, 0x79);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa4);
++	dsi_dcs_write_seq(dsi, 0xf3, 0x0b);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xfa, 0x5a);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa4);
++	dsi_dcs_write_seq(dsi, 0xf3, 0x0b);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xfa, 0x01);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa8);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x09);
++	dsi_dcs_write_seq(dsi, 0x00, 0xcb);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x09);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb6);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x05, 0x05);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb8);
++	dsi_dcs_write_seq(dsi, 0xc5, 0x19, 0x19);
++	dsi_dcs_write_seq(dsi, 0x00, 0x91);
++	dsi_dcs_write_seq(dsi, 0xa5, 0x40);
++	dsi_dcs_write_seq(dsi, 0x00, 0xb2);
++	dsi_dcs_write_seq(dsi, 0xce, 0x7a);
++	dsi_dcs_write_seq(dsi, 0x00, 0xa4);
++	dsi_dcs_write_seq(dsi, 0xf3, 0x0b);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xfa, 0x5a);
++	dsi_dcs_write_seq(dsi, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0xff, 0x00, 0x00, 0x00);
++	dsi_dcs_write_seq(dsi, 0x00, 0x80);
++	dsi_dcs_write_seq(dsi, 0xff, 0x00, 0x00);
++
++	ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
++	if (ret < 0) {
++		dev_err(dev, "Failed to exit sleep mode: %d\n", ret);
++		return ret;
++	}
++	msleep(128);
++
++	/*
++	 * No PPS or compression-mode command: the stock kernel sends neither
++	 * (samsung,no_qcom_pps, nothing in the on-commands). The DDIC takes its
++	 * DSC parameters from the vendor B4 bank in the init sequence above, so
++	 * ctx->dsc must stay consistent with those values.
++	 */
++	if (no_dsc) {
++		ret = mipi_dsi_compression_mode(dsi, false);
++		if (ret < 0) {
++			dev_err(dev, "Failed to disable compression: %d\n", ret);
++			return ret;
++		}
++	}
++
++	ret = mipi_dsi_dcs_set_display_on(dsi);
++	if (ret < 0) {
++		dev_err(dev, "Failed to set display on: %d\n", ret);
++		return ret;
++	}
++
++	dsi_dcs_write_seq(dsi, 0x35, 0x00);
++	msleep(32);
++
++	/* Enable backlight PWM control (stock samsung,tft_pwm_tx_cmds_revA). */
++	dsi_dcs_write_seq(dsi, 0x51, 0x4b, 0x00);
++	dsi_dcs_write_seq(dsi, 0x53, 0x24);
++	dsi_dcs_write_seq(dsi, 0x55, 0x01);
++
++	return 0;
++}
++
++static int ft8203_ts124qdm_wqxga_off(struct ft8203_ts124qdm_wqxga *ctx)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi;
++	struct device *dev = &dsi->dev;
++	int ret;
++
++	ret = mipi_dsi_dcs_enter_sleep_mode(dsi);
++	if (ret < 0) {
++		dev_err(dev, "Failed to enter sleep mode: %d\n", ret);
++		return ret;
++	}
++	msleep(32);
++
++	return 0;
++}
++
++static int ft8203_ts124qdm_wqxga_prepare(struct drm_panel *panel)
++{
++	struct ft8203_ts124qdm_wqxga *ctx = to_ft8203_ts124qdm_wqxga(panel);
++	struct device *dev = &ctx->dsi->dev;
++	int ret;
++
++	if (ctx->prepared)
++		return 0;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++	if (ret < 0) {
++		dev_err(dev, "Failed to enable regulators: %d\n", ret);
++		return ret;
++	}
++
++	ft8203_ts124qdm_wqxga_reset(ctx);
++
++	ret = ft8203_ts124qdm_wqxga_on(ctx);
++	if (ret < 0) {
++		dev_err(dev, "Failed to initialize panel: %d\n", ret);
++		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++		return ret;
++	}
++
++	ctx->prepared = true;
++	return 0;
++}
++
++static int ft8203_ts124qdm_wqxga_unprepare(struct drm_panel *panel)
++{
++	struct ft8203_ts124qdm_wqxga *ctx = to_ft8203_ts124qdm_wqxga(panel);
++	struct device *dev = &ctx->dsi->dev;
++	int ret;
++
++	if (!ctx->prepared)
++		return 0;
++
++	if (keep_powered)
++		return 0;
++
++	ret = ft8203_ts124qdm_wqxga_off(ctx);
++	if (ret < 0)
++		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
++
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++
++	ctx->prepared = false;
++	return 0;
++}
++
++static const struct drm_display_mode ft8203_ts124qdm_wqxga_mode = {
++	.clock = (1600 + 90 + 8 + 89) * (2560 + 16 + 8 + 13) * 60 / 1000,
++	.hdisplay = 1600,
++	.hsync_start = 1600 + 90,
++	.hsync_end = 1600 + 90 + 8,
++	.htotal = 1600 + 90 + 8 + 89,
++	.vdisplay = 2560,
++	.vsync_start = 2560 + 16,
++	.vsync_end = 2560 + 16 + 8,
++	.vtotal = 2560 + 16 + 8 + 13,
++	.width_mm = 166,
++	.height_mm = 266,
++};
++
++static int ft8203_ts124qdm_wqxga_get_modes(struct drm_panel *panel,
++					   struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &ft8203_ts124qdm_wqxga_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++
++	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++	drm_mode_probed_add(connector, mode);
++
++	return 1;
++}
++
++static const struct drm_panel_funcs ft8203_ts124qdm_wqxga_panel_funcs = {
++	.prepare = ft8203_ts124qdm_wqxga_prepare,
++	.unprepare = ft8203_ts124qdm_wqxga_unprepare,
++	.get_modes = ft8203_ts124qdm_wqxga_get_modes,
++};
++
++/* Samsung ss_tft_pwm() for FT8203 TS124QDM (12-bit PWM, levels 2..255). */
++static u32 ft8203_ss_tft_pwm(u32 level)
++{
++	if (level > 125)
++		return 1200 + (level - 125) * ((3231 - 1200) * 1024 / 130) / 1024;
++	return 32 + (level - 2) * ((1200 - 32) * 1024 / 123) / 1024;
++}
++
++static int ft8203_ts124qdm_wqxga_bl_update_status(struct backlight_device *bl)
++{
++	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	u32 level = max_t(u32, bl->props.brightness, 2);
++	u32 pwm;
++	u8 payload[2];
++	unsigned long flags = dsi->mode_flags;
++	int ret;
++
++	if (backlight_is_blank(bl))
++		level = 2;
++
++	pwm = ft8203_ss_tft_pwm(level);
++	payload[0] = (pwm >> 4) & 0xff;
++	payload[1] = pwm & 0x0f;
++
++	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
++				 payload, sizeof(payload));
++	if (ret >= 0) {
++		u8 ctrl = 0x24;
++		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
++					 &ctrl, sizeof(ctrl));
++	}
++	dsi->mode_flags = flags;
++
++	return ret < 0 ? ret : 0;
++}
++
++static const struct backlight_ops ft8203_ts124qdm_wqxga_bl_ops = {
++	.update_status = ft8203_ts124qdm_wqxga_bl_update_status,
++};
++
++static struct backlight_device *
++ft8203_ts124qdm_wqxga_create_backlight(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.scale = BACKLIGHT_SCALE_NON_LINEAR,
++		.brightness = 125,
++		.max_brightness = 255,
++	};
++
++	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
++					      &ft8203_ts124qdm_wqxga_bl_ops, &props);
++}
++
++static int ft8203_ts124qdm_wqxga_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct ft8203_ts124qdm_wqxga *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct ft8203_ts124qdm_wqxga, panel,
++				   &ft8203_ts124qdm_wqxga_panel_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ctx->supplies[0].supply = "vddi";
++	ctx->supplies[1].supply = "avdd";
++	ctx->supplies[2].supply = "avee";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ctx->supplies),
++				      ctx->supplies);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Failed to get regulators\n");
++
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
++				     "Failed to get reset-gpios\n");
++
++	ctx->dsi = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	/*
++	 * The init sequence is sent over DSI, so the host has to be powered up
++	 * and clocking before the panel is prepared - otherwise every DCS write
++	 * fails and prepare() bails out with -EINVAL.
++	 */
++	ctx->panel.prepare_prev_first = true;
++
++	/*
++	 * The stock device tree runs this panel compressed: DSC 1.1 with two
++	 * 800x40 slices per line at 8 bits per pixel. The msm DSI host packs
++	 * and sends the PPS itself once dsi->dsc is set.
++	 */
++	ctx->dsc.dsc_version_major = 1;
++	ctx->dsc.dsc_version_minor = 1;
++	ctx->dsc.slice_height = 40;
++	ctx->dsc.slice_width = 800;
++	ctx->dsc.slice_count = 2;
++	ctx->dsc.bits_per_component = 8;
++	ctx->dsc.bits_per_pixel = 8 << 4;
++	ctx->dsc.block_pred_enable = block_pred;
++	if (!no_dsc) {
++		dsi->dsc = &ctx->dsc;
++		if (slice_per_pkt >= 2)
++			dsi->mode_flags |= MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
++	}
++
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	/*
++	 * Burst mode: the stock panel node sets bllp-power-mode (and not the
++	 * hfp/hbp/hsa ones), and runs the link at 676 MHz per lane while the
++	 * compressed stream only needs ~557 Mbps - that headroom is what burst
++	 * mode is for. Driving it as a non-burst mode gives DLN0 PHY errors and
++	 * a lit but blank panel.
++	 */
++	dsi->mode_flags |= MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS |
++			   MIPI_DSI_MODE_LPM;
++	if (traffic == 1)
++		dsi->mode_flags |= MIPI_DSI_MODE_VIDEO_SYNC_PULSE;
++	else if (traffic == 2)
++		dsi->mode_flags |= MIPI_DSI_MODE_VIDEO_BURST;
++
++	ctx->panel.backlight = ft8203_ts124qdm_wqxga_create_backlight(dsi);
++	if (IS_ERR(ctx->panel.backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
++				     "Failed to create backlight\n");
++
++	drm_panel_add(&ctx->panel);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret < 0) {
++		dev_err(dev, "Failed to attach to DSI host: %d\n", ret);
++		drm_panel_remove(&ctx->panel);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void ft8203_ts124qdm_wqxga_remove(struct mipi_dsi_device *dsi)
++{
++	struct ft8203_ts124qdm_wqxga *ctx = mipi_dsi_get_drvdata(dsi);
++	int ret;
++
++	ret = mipi_dsi_detach(dsi);
++	if (ret < 0)
++		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id ft8203_ts124qdm_wqxga_of_match[] = {
++	/* TODO(verify): panel vendor is unknown, named after the FocalTech
++	 * FT8203 driver IC for now. Revisit before upstreaming. */
++	{ .compatible = "focaltech,ft8203-ts124qdm" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ft8203_ts124qdm_wqxga_of_match);
++
++static struct mipi_dsi_driver ft8203_ts124qdm_wqxga_driver = {
++	.probe = ft8203_ts124qdm_wqxga_probe,
++	.remove = ft8203_ts124qdm_wqxga_remove,
++	.driver = {
++		.name = "panel-ft8203-ts124qdm-wqxga",
++		.of_match_table = ft8203_ts124qdm_wqxga_of_match,
++	},
++};
++module_mipi_dsi_driver(ft8203_ts124qdm_wqxga_driver);
++
++MODULE_AUTHOR("TAAGLAB");
++MODULE_DESCRIPTION("DRM driver for ss_dsi_panel_FT8203_TS124QDM_WQXGA");
++MODULE_LICENSE("GPL v2");
+\ No newline at end of file
+-- 
+2.47.3
+

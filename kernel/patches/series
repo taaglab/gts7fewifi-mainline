@@ -15,3 +15,6 @@
 0015-backlight-add-gts7fe-dsi.patch
 0016-usb-typec-add-gts7fe-ps5169.patch
 0017-interconnect-qcom-osm-l3-sm7325-dynamic-vote.patch
+0018-drm-msm-dpu-dsc-round-up-active-width.patch
+0019-drm-msm-dsi-short-vblank-and-xfer-skip-clk-rate.patch
+0020-drm-panel-add-ft8203-ts124qdm-wqxga.patch

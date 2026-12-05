@@ -1,25 +1,87 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// base4: describe the built-in 12.4" FT8203 TS124QDM panel (WQXGA, native portrait
-// 1600x2560) for simpledrm. With a "panel" reference the patched simpledrm reports a
-// DSI connector, so GNOME/Mutter treats it as the internal display (auto-rotate,
-// rotation lock, touchscreen mapping), and the physical size replaces the 96-dpi
-// guess (previously reported as a 31" monitor).
+// Native Qualcomm DRM/MSM DPU + DSI + BOE TS124QDM / FT8203 1600x2560 DSC 1.1 panel
+// for Samsung Galaxy Tab S7 FE Wi-Fi (SM-T733 / SM7325).
+// Keeps simple-framebuffer as early boot fallback.
+
 / {
-    s7fe_panel: panel {
-        compatible = "samsung,ts124qdm-ft8203";
-        width-mm = <167>;
-        height-mm = <267>;
-    };
+	s7fe_panel: panel {
+		compatible = "samsung,ts124qdm-ft8203";
+		width-mm = <167>;
+		height-mm = <267>;
+	};
+
+	panel_avdd: regulator-panel-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "panel_buck_en";
+		gpio = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
+	panel_avee: regulator-panel-avee {
+		compatible = "regulator-fixed";
+		regulator-name = "panel_buck_en2";
+		gpio = <&tlmm 97 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
+	panel_boost: regulator-panel-boost {
+		compatible = "regulator-fixed";
+		regulator-name = "panel_boost_en";
+		gpio = <&tlmm 98 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
 };
 
 &framebuffer0 {
-    panel = <&s7fe_panel>;
+	panel = <&s7fe_panel>;
 };
 
-// Brightness over the DSI link the boot loader left running (patch 0015).
-/ {
-    backlight {
-        compatible = "samsung,gts7fe-dsi-backlight";
-        samsung,dsi-controller = <&mdss_dsi>;
-    };
+&pm8350c_l8 {
+	regulator-name = "panel_ldo_en";
+	regulator-min-microvolt = <1904000>;
+	regulator-max-microvolt = <1904000>;
+	regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+	regulator-boot-on;
+};
+
+&dispcc {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi {
+	vdda-supply = <&pm7325_l6>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "focaltech,ft8203-ts124qdm";
+		reg = <0>;
+		reset-gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
+		vddi-supply = <&pm8350c_l8>;
+		avdd-supply = <&panel_avdd>;
+		avee-supply = <&panel_avee>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in>;
+};
+
+&mdss_dsi_phy {
+	vdds-supply = <&pm8350c_l10>;
+	status = "okay";
 };
