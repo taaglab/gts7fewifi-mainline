@@ -30,10 +30,10 @@ TWRP, then Anthony Karantonis's Debian 13 on the 5.4 kernel, then this mainline 
 | Cameras | Rear 8 MP with autofocus, front 5 MP, via libcamera and the SCAM app |
 | GPS, accelerometer, light sensor | Working |
 | Charging | 9 V USB PD with Samsung's limits |
-| Sleep | s2idle works; the SoC does not reach its deepest states |
+| Sleep | s2idle works (60 s RTC-wake verified with 0 spurious wakes); overnight drain not yet measured |
 | USB-C | Device and host mode (hub, flash drive, keyboard, mouse, gamepad with rumble tested) |
 | USB 3 | SuperSpeed (5 Gb/s) in both plug directions, device and host. See [docs/USB3.md](docs/USB3.md) for numbers, limits and untested cases |
-| microSD, volume keys, CPU frequency scaling | Working |
+| microSD, volume keys, CPU/L3 scaling | Working. Dynamic EPSS L3 scaling (1190-1517 MHz), high-res timers, ThinLTO, zstd zram + MGLRU, power profiles and `s7fe-game-boost`; see [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
 
 Work in progress (not working yet): video out and a real panel (display) driver.
 
@@ -64,6 +64,8 @@ USB devices attached, overnight battery drain.
 | GENI UART CTS and RX buffer changes | patch 0007 |
 | Backlight over a boot-loader-initialised DSI link, without a display driver | patch 0015 |
 | USB 3 plug orientation (PS5169 redriver) without an in-kernel Type-C port driver | patch 0016, `kernel/dts/usb3.dtsi` |
+| SM7325 dynamic EPSS L3 cache scaling (`0x90` vote + `get_bw`) | patch 0017 |
+| Performance profiles, prime-core idle fix, zstd zram + MGLRU and `s7fe-game-boost` | [docs/PERFORMANCE.md](docs/PERFORMANCE.md), `rootfs/usr/local/sbin/gts7fe-power-profiles`, `rootfs/usr/local/bin/s7fe-game-boost` |
 | SM5714 USB PD, charging, OTG from userspace | `rootfs/usr/local/sbin/gts7fe-chargectl` |
 | GNOME 48 keeping a tablet pen's hover after it leaves range | `rootfs/usr/local/sbin/gts7fe-penpark` |
 | Sensor-hub orientation through iio-sensor-proxy's D-Bus API | `rootfs/usr/local/lib/s7fe-sensors/` |

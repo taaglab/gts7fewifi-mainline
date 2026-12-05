@@ -84,10 +84,12 @@ git clone -q "$UNILOADER_GIT" "$loader"
 git -C "$loader" checkout -q a3933a2
 patch -p1 -s -d "$loader" -i "$repo/boot/uniloader/0001-add-samsung-gts7fewifi.patch"
 # Keep loader, kernel and initramfs above the range Samsung's ABL loads into.
-sed -i -e 's/0xa1000000/0xa4000000/' -e 's/0xa2000000/0xa6000000/' -e 's/0xa3000000/0xa8000000/' \
+# With ThinLTO, perf and tracing enabled the kernel Image is ~30 MB, so place
+# the kernel at 0xa8000000 and initramfs at 0xaa000000 (all below 0xaf000000).
+sed -i -e 's/0xa1000000/0xa4000000/' -e 's/0xa2000000/0xa8000000/' -e 's/0xa3000000/0xaa000000/' \
     "$loader/configs/gts7fewifi_defconfig"
 make -C "$loader" ARCH=aarch64 LLVM=1 gts7fewifi_defconfig >/dev/null
-for want in TEXT_BASE=0xa4000000 PAYLOAD_ENTRY=0xa6000000 RAMDISK_ENTRY=0xa8000000; do
+for want in TEXT_BASE=0xa4000000 PAYLOAD_ENTRY=0xa8000000 RAMDISK_ENTRY=0xaa000000; do
     grep -qx "CONFIG_$want" "$loader/.config" || { echo "uniLoader address $want not set" >&2; exit 1; }
 done
 mkdir -p "$loader/blob"

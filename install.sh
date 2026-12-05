@@ -58,7 +58,7 @@ fi
 systemctl daemon-reload
 # Not enabled here: gts7fe-usbconsole (passwordless root on USB), gts7fe-sdcard and
 # gts7fe-sdapps (need your own microSD set-up). Enable them yourself if wanted.
-for unit in gts7fe-adsp.service gts7fe-audio-mic.service gts7fe-gnssd.service gts7fe-hexagonrpcd.service gts7fe-penpark.service \
+for unit in gts7fe-adsp.service gts7fe-audio-mic.service gts7fe-gnssd.service gts7fe-hexagonrpcd.service gts7fe-mglru.service gts7fe-penpark.service \
     gts7fe-power-profiles.service gts7fe-powerd.service gts7fe-sensord.service gts7fe-speakers.service \
     gts7fe-spen.service gts7fe-usb3-bus.service gts7fe-zram.service wifi-regdom.service gts7fe-smaps-gps.socket \
     gts7fe-chargectl.timer gts7fe-powerkey.timer; do

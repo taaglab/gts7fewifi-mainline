@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Expose the tablet's CPU profiles through GNOME's Power Mode D-Bus API."""
 import json
+import os
+import struct
 import signal
 import time
 from pathlib import Path
@@ -13,6 +15,27 @@ OBJECT = "/org/freedesktop/UPower/PowerProfiles"
 PROFILES = ("power-saver", "balanced", "performance")
 BASELINE = Path("/run/gts7fe-power-profiles/ceilings.json")
 SELECTED = Path("/var/lib/gts7fe-power-profiles/selected")
+EXTRA = Path("/var/lib/gts7fe-power-profiles/extra")
+GPU = Path("/sys/class/devfreq/3d00000.gpu")
+# Extra Performance uses only stock limits: this unit's GPU speed bin tops out
+# at 550 MHz and its CPU firmware tables at 1.8048/2.4/2.4 GHz.
+GPU_STOCK_MAX = 550000000
+IDLE_GOVERNOR = Path("/sys/devices/system/cpu/cpuidle/current_governor")
+THP = Path("/sys/kernel/mm/transparent_hugepage/enabled")
+# Phase Two (2026-12-04): when ALL three Gold cores (cpu4-6) sit in state2
+# ("big-rail-power-down") the firmware moves the prime core from its 2400 MHz row to
+# the 2208 MHz row (fixed-work chunk timing: 10.0 us -> 10.9 us). Silver idle state
+# does not matter. Keeping only cpu4 out of state2 restores 2400 MHz while the other
+# six cores keep their deepest idle state.
+DEEP_IDLE = [Path("/sys/devices/system/cpu/cpu4/cpuidle/state2/disable")]
+# Cores Phase One blocked; restored to enabled when this version starts.
+LEGACY_DEEP_IDLE = [Path(f"/sys/devices/system/cpu/cpu{c}/cpuidle/state2/disable") for c in range(7)]
+# L3 cache frequency is managed dynamically in-kernel by osm-l3 (Phase Three p3a+):
+# SM7325 uses EPSS_REG_L3_VOTE (0x90) driven by CPU OPP votes (1190.4..1516.8 MHz).
+# Scheduler HRTICK (needs HIGH_RES_TIMERS, kernel p2a+): exact slice expiry instead of the
+# 4 ms tick. Measured under full load: 60 Hz frame p99 13.07 -> 12.2 ms, fair-task wake max
+# ~5 -> ~2.8 ms, hackbench unchanged. Performance only.
+SCHED_FEATURES = Path("/sys/kernel/debug/sched/features")
 LOGIN = "org.freedesktop.login1"
 XML = f"""<node><interface name="{NAME}">
 <property name="ActiveProfile" type="s" access="readwrite"/>
@@ -53,15 +76,70 @@ class Profiles:
             remember(BASELINE, json.dumps(current))
         self.ceilings = json.loads(BASELINE.read_text())
         self.active = "balanced"
+        self.extra = False
+        self.idle_default = IDLE_GOVERNOR.read_text().strip()
+        self.idle_choices = Path(
+            "/sys/devices/system/cpu/cpuidle/available_governors").read_text().split()
+        self.thp_default = None
+        if THP.exists() and "madvise" in THP.read_text():
+            self.thp_default = "madvise"  # kernel default; fixed so restarts never adopt "always"
+        self.deep_idle = [p for p in DEEP_IDLE if p.exists()]
+        # Cores whose deepest state every profile keeps enabled (re-asserted on each apply so
+        # a manual or Phase One setting cannot linger across profile changes).
+        self.deep_idle_on = [p for p in LEGACY_DEEP_IDLE if p.exists() and p not in self.deep_idle]
+        self.latency = None
+        self.gpu_min = None
+        if (GPU / "available_frequencies").exists():
+            gpu_rates = list(map(int, (GPU / "available_frequencies").read_text().split()))
+            if gpu_rates:
+                self.gpu_min = str(min(gpu_rates))
+
+    def _restore_gpu_floor(self):
+        if self.gpu_min and (GPU / "min_freq").exists():
+            if (GPU / "min_freq").read_text().strip() != self.gpu_min:
+                (GPU / "min_freq").write_text(self.gpu_min)
+
+    def set_extra(self, wanted):
+        """Hold stock maximum GPU clock and shallow CPU idle while wanted."""
+        if wanted and self.active != "performance":
+            wanted = False
+        if wanted == self.extra:
+            if not wanted:
+                self._restore_gpu_floor()
+            return
+        if wanted:
+            rates = (GPU / "available_frequencies").read_text().split()
+            if str(GPU_STOCK_MAX) not in rates or int((GPU / "max_freq").read_text()) != GPU_STOCK_MAX:
+                raise OSError("GPU stock 550 MHz limit is not in effect")
+            latency = os.open("/dev/cpu_dma_latency", os.O_WRONLY | os.O_CLOEXEC)
+            try:
+                os.write(latency, struct.pack("i", 0))
+                (GPU / "min_freq").write_text(str(GPU_STOCK_MAX))
+            except OSError:
+                os.close(latency)
+                raise
+            self.latency, self.extra = latency, True
+        else:
+            try:
+                self._restore_gpu_floor()
+            finally:
+                os.close(self.latency)
+                self.latency, self.extra = None, False
+        print(f"Extra performance {'on' if self.extra else 'off'}", flush=True)
 
     def apply(self, profile, persist=False):
+        if profile != "performance":
+            self.set_extra(False)
         governor = "performance" if profile == "performance" else "schedutil"
         previous = {}
         try:
             for policy in self.policies:
+                min_freq = (policy / "cpuinfo_min_freq").read_text().strip()
+                if (policy / "scaling_min_freq").read_text().strip() != min_freq:
+                    (policy / "scaling_min_freq").write_text(min_freq)
                 cap = self.ceilings[policy.name]
                 if profile == "power-saver":
-                    minimum = int((policy / "scaling_min_freq").read_text())
+                    minimum = int(min_freq)
                     cap = max(frequency for frequency in self.frequencies[policy.name]
                               if minimum <= frequency <= min(cap, max(minimum, 1516800)))
                 for path, value in (
@@ -79,6 +157,37 @@ class Profiles:
                             observed = path.read_text().strip()
                         if observed != value:
                             raise OSError(f"{path} reported {observed}, expected {value}")
+            idle = "menu" if profile == "performance" and "menu" in self.idle_choices \
+                else self.idle_default
+            if IDLE_GOVERNOR.read_text().strip() != idle:
+                previous[IDLE_GOVERNOR] = IDLE_GOVERNOR.read_text().strip()
+                IDLE_GOVERNOR.write_text(idle)
+            fast = profile == "performance"
+            if not self.extra:
+                self._restore_gpu_floor()
+            try:
+                if SCHED_FEATURES.exists() and "HRTICK" in SCHED_FEATURES.read_text():
+                    SCHED_FEATURES.write_text("HRTICK" if fast else "NO_HRTICK")
+            except OSError as error:
+                print(f"HRTICK not changed: {error}", flush=True)
+            for path in self.deep_idle_on:
+                if path.read_text().strip() != "0":
+                    path.write_text("0")
+            # Battery session 2026-12-05: blocking only cpu4's state2 cost nothing measurable at
+            # idle (Balanced 2.204-2.220 W vs 2.231-2.233 W), so Balanced keeps full prime speed too.
+            for path in self.deep_idle:
+                want = "0" if profile == "power-saver" else "1"
+                old = path.read_text().strip()
+                if old != want:
+                    path.write_text(want)
+                    previous[path] = old
+            if self.thp_default:
+                want = "always" if fast else self.thp_default
+                text = THP.read_text()
+                old = text[text.index("[") + 1:text.index("]")]
+                if old != want:
+                    THP.write_text(want)
+                    previous[THP] = old
             if persist:
                 remember(SELECTED, profile + "\n")
         except (OSError, ValueError):
@@ -90,6 +199,31 @@ class Profiles:
             raise
         self.active = profile
         print(f"Applied {profile}", flush=True)
+        if profile == "performance" and EXTRA.exists():
+            try:
+                self.set_extra(True)
+            except OSError as error:
+                print(f"Extra performance refused: {error}", flush=True)
+
+    def reload_extra(self):
+        """SIGUSR1 from gts7fe-extra-performance: follow the flag file."""
+        try:
+            if EXTRA.exists():
+                if self.active != "performance":
+                    self.apply("performance", persist=True)
+                    self.changed()
+                self.set_extra(True)
+            else:
+                self.set_extra(False)
+        except OSError as error:
+            print(f"Extra performance refused: {error}", flush=True)
+        return True
+
+    def changed(self):
+        self.bus.emit_signal(None, OBJECT, "org.freedesktop.DBus.Properties",
+                             "PropertiesChanged", GLib.Variant("(sa{sv}as)", (
+                                 NAME, {"ActiveProfile": GLib.Variant("s", self.active)}, [],
+                             )))
 
     def get(self, connection, sender, path, interface, name):
         if name == "ActiveProfile":
@@ -134,10 +268,7 @@ class Profiles:
             if not self.permitted(sender):
                 return False
             self.apply(profile, persist=True)
-            self.bus.emit_signal(None, OBJECT, "org.freedesktop.DBus.Properties",
-                                 "PropertiesChanged", GLib.Variant("(sa{sv}as)", (
-                                     NAME, {"ActiveProfile": GLib.Variant("s", profile)}, [],
-                                 )))
+            self.changed()
         except (GLib.Error, OSError, ValueError) as error:
             print(error, flush=True)
             return False
@@ -169,8 +300,10 @@ def main():
     owner = Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
                                            None, lost)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (loop.quit(), False)[1])
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, profiles.reload_extra)
     loop.run()
     Gio.bus_unown_name(owner)
+    profiles.set_extra(False)
     if profiles.active != "balanced":
         profiles.apply("balanced")
 

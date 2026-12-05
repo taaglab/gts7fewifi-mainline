@@ -14,3 +14,4 @@
 0014-DIAG-serial-qcom-geni-uart5.patch
 0015-backlight-add-gts7fe-dsi.patch
 0016-usb-typec-add-gts7fe-ps5169.patch
+0017-interconnect-qcom-osm-l3-sm7325-dynamic-vote.patch

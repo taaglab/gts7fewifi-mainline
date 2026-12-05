@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# s7fe-game-boost: run a game (and every thread/child it starts) with uclamp.min = 1024.
+# The scheduler places its threads on the Gold/Prime cores and schedutil + osm-l3 run them
+# and L3 at full clock (2400 / 1516.8 MHz), even in Balanced, while background tasks stay
+# energy-efficient (EAS).
+#
+# Optional --gl flag (OpenGL / WineD3D games under Wayland/XWayland):
+#   Also sets vblank_mode=0 and mesa_glthread=true. Wayland compositors already present
+#   tear-free, and disabling GL swap-interval blocking avoids 60 Hz vblank quantization
+#   stalls (+24-32% FPS and ~2x tighter p99 frame times measured on MudRunner).
+#
+# Usage: s7fe-game-boost [--gl] <command> [args...]
+if [ "${1:-}" = "--gl" ]; then
+    shift
+    export vblank_mode=0
+    export mesa_glthread=true
+fi
+if [ "$#" -eq 0 ]; then
+    echo "usage: s7fe-game-boost [--gl] <command> [args...]" >&2
+    exit 2
+fi
+if [ -e /proc/sys/kernel/sched_util_clamp_min ]; then
+    exec uclampset -m 1024 "$@"
+fi
+exec "$@"   # kernel without uclamp: run unchanged

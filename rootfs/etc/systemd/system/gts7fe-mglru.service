@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=SM-T733: enable multi-generational LRU (MGLRU) when supported
+ConditionPathExists=/sys/kernel/mm/lru_gen/enabled
+DefaultDependencies=no
+Before=swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c "echo y > /sys/kernel/mm/lru_gen/enabled"
+
+[Install]
+WantedBy=sysinit.target

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 [Unit]
-Description=SM-T733: compressed RAM swap (zram, LZ4)
+Description=SM-T733: compressed RAM swap (zram, zstd when available, else LZ4)
 ConditionPathExists=/sys/class/zram-control
 ConditionPathExists=/proc/swaps
 DefaultDependencies=no
@@ -10,9 +10,10 @@ After=systemd-modules-load.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Size the zram device to the RAM size (3.2 GiB); with LZ4 it typically holds
-# 2-3x that in pages while using far less real memory. Highest priority swap.
-ExecStart=/bin/sh -c 'test -b /dev/zram0 || cat /sys/class/zram-control/hot_add >/dev/null; echo lz4 > /sys/block/zram0/comp_algorithm; awk "/MemTotal/{print \$2 * 1024}" /proc/meminfo > /sys/block/zram0/disksize; mkswap -q /dev/zram0; swapon -p 100 /dev/zram0'
+# zstd measured ~2x throughput and ~90% less memory-stall time than LZ4 under
+# game-like pressure on 4 GB RAM, with 5-6.8x live compression ratio. Falls back
+# cleanly to LZ4 on kernels without CONFIG_ZRAM_BACKEND_ZSTD.
+ExecStart=/bin/sh -c 'test -b /dev/zram0 || cat /sys/class/zram-control/hot_add >/dev/null; if grep -qw zstd /sys/block/zram0/comp_algorithm; then echo zstd; else echo lz4; fi > /sys/block/zram0/comp_algorithm; awk "/MemTotal/{print \$2 * 1024}" /proc/meminfo > /sys/block/zram0/disksize; mkswap -q /dev/zram0; swapon -p 100 /dev/zram0'
 ExecStop=/bin/sh -c 'swapoff /dev/zram0; echo 1 > /sys/block/zram0/reset'
 
 [Install]

@@ -1,0 +1,93 @@
+Subject: [PATCH 17/17] interconnect: qcom: osm-l3: enable dynamic EPSS L3 vote on SM7325
+
+SM7325 shares kodiak.dtsi ("qcom,sc7280-epss-l3", "qcom,epss-l3") with
+SC7280, but its CPUCP firmware ignores EPSS_REG_PERF_STATE (0x320) and
+honours EPSS_REG_L3_VOTE (0x90) across the full LUT up to 1516.8 MHz
+(row 10, 860 mV), with a 1190.4 MHz hardware idle floor.
+
+Also implement qcom_osm_l3_get_bw() returning 0 so epss_l3 starts without
+an INT_MAX boot floor and scales dynamically with CPU OPP votes even when
+unrelated SoC interconnect providers have not completed sync_state().
+
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm7325.dtsi b/arch/arm64/boot/dts/qcom/sm7325.dtsi
+index beb279956..eb1106dcb 100644
+--- a/arch/arm64/boot/dts/qcom/sm7325.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm7325.dtsi
+@@ -15,3 +15,8 @@
+ &cpu5 { compatible = "qcom,kryo670"; };
+ &cpu6 { compatible = "qcom,kryo670"; };
+ &cpu7 { compatible = "qcom,kryo670"; };
++
++/* SM7325 CPUCP firmware honours EPSS_REG_L3_VOTE (0x90), not 0x320. */
++&epss_l3 {
++	compatible = "qcom,sm7325-epss-l3", "qcom,epss-l3";
++};
+diff --git a/drivers/interconnect/qcom/osm-l3.c b/drivers/interconnect/qcom/osm-l3.c
+index ecad636b5..8ac8650dd 100644
+--- a/drivers/interconnect/qcom/osm-l3.c
++++ b/drivers/interconnect/qcom/osm-l3.c
+@@ -121,6 +121,19 @@ static const struct qcom_osm_l3_desc epss_l3_l3_vote = {
+ 	.lut_max_entries = LUT_MAX_ENTRIES,
+ };
+ 
++static int qcom_osm_l3_get_bw(struct icc_node *node, u32 *avg, u32 *peak)
++{
++	/*
++	 * Start with no boot-time floor so dynamic CPU OPP votes control the
++	 * L3 clock immediately even if unrelated SoC interconnect providers
++	 * have not completed sync_state().
++	 */
++	*avg = 0;
++	*peak = 0;
++
++	return 0;
++}
++
+ static int qcom_osm_l3_set(struct icc_node *src, struct icc_node *dst)
+ {
+ 	struct qcom_osm_l3_icc_provider *qp;
+@@ -200,6 +213,14 @@ static int qcom_osm_l3_probe(struct platform_device *pdev)
+ 	if (!desc)
+ 		return -EINVAL;
+ 
++	/*
++	 * SM7325 shares kodiak.dtsi ("qcom,sc7280-epss-l3") with SC7280, but
++	 * its CPUCP firmware ignores EPSS_REG_PERF_STATE (0x320) and honours
++	 * EPSS_REG_L3_VOTE (0x90) up to the top LUT state (1516.8 MHz).
++	 */
++	if (desc == &epss_l3_perf_state && of_machine_is_compatible("qcom,sm7325"))
++		desc = &epss_l3_l3_vote;
++
+ 	qp->reg_perf_state = desc->reg_perf_state;
+ 
+ 	for (i = 0; i < desc->lut_max_entries; i++) {
+@@ -236,6 +257,7 @@ static int qcom_osm_l3_probe(struct platform_device *pdev)
+ 	provider->set = qcom_osm_l3_set;
+ 	provider->aggregate = icc_std_aggregate;
+ 	provider->xlate = of_icc_xlate_onecell;
++	provider->get_bw = qcom_osm_l3_get_bw;
+ 	provider->data = data;
+ 
+ 	icc_provider_init(provider);
+@@ -271,6 +293,12 @@ static int qcom_osm_l3_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, qp);
+ 
++	dev_info(&pdev->dev, "EPSS/OSM L3: %u states (%lu..%lu kHz), vote reg 0x%x\n",
++		 qp->max_state,
++		 qp->max_state ? qp->lut_tables[0] / 1000 : 0,
++		 qp->max_state ? qp->lut_tables[qp->max_state - 1] / 1000 : 0,
++		 qp->reg_perf_state);
++
+ 	return 0;
+ err:
+ 	icc_nodes_remove(provider);
+@@ -284,6 +312,7 @@ static const struct of_device_id osm_l3_of_match[] = {
+ 	{ .compatible = "qcom,sa8775p-epss-l3", .data = &epss_l3_perf_state },
+ 	{ .compatible = "qcom,sc7180-osm-l3", .data = &osm_l3 },
+ 	{ .compatible = "qcom,sc7280-epss-l3", .data = &epss_l3_perf_state },
++	{ .compatible = "qcom,sm7325-epss-l3", .data = &epss_l3_l3_vote },
+ 	{ .compatible = "qcom,sdm845-osm-l3", .data = &osm_l3 },
+ 	{ .compatible = "qcom,shikra-epss-l3", .data = &shikra_epss_l3_perf_state },
+ 	{ .compatible = "qcom,sm8150-osm-l3", .data = &osm_l3 },

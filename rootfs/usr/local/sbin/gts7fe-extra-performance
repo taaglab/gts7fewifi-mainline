@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Galaxy Tab S7 FE: Extra Performance on top of the Performance power mode.
+# Holds the GPU at its stock 550 MHz maximum and keeps CPUs out of deep idle
+# (faster wake-up, slightly higher idle power). No overclock. Run as root.
+set -eu
+FLAG=/var/lib/gts7fe-power-profiles/extra
+case "${1:-status}" in
+  on)  touch "$FLAG" ;;
+  off) rm -f "$FLAG" ;;
+  status) ;;
+  *) echo "usage: $0 on|off|status" >&2; exit 2 ;;
+esac
+[ "${1:-status}" = status ] || { systemctl kill -s USR1 gts7fe-power-profiles.service; sleep 0.5; }
+G=/sys/class/devfreq/3d00000.gpu
+printf 'flag=%s gpu_min=%s gpu_max=%s cpu_governor=%s\n' \
+  "$([ -e "$FLAG" ] && echo on || echo off)" "$(cat $G/min_freq)" "$(cat $G/max_freq)" \
+  "$(cat /sys/devices/system/cpu/cpufreq/policy7/scaling_governor)"
+journalctl -u gts7fe-power-profiles.service -n 1 -o cat --no-pager 2>/dev/null || true
