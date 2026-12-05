@@ -18,27 +18,28 @@ TWRP, then Anthony Karantonis's Debian 13 on the 5.4 kernel, then this mainline 
 [docs/INSTALL.md](docs/INSTALL.md). We recommend doing the upgrade together with Claude Code or Codex:
 [docs/AI-ASSISTED-INSTALL.md](docs/AI-ASSISTED-INSTALL.md).
 
-## What works (on the tested unit)
+## Hardware support matrix (on the tested SM-T733 unit)
 
-| Part | State |
-|---|---|
-| Display | Native Qualcomm DRM/MSM (`msm_dpu` + `ae94000.dsi` + `FT8203` BOE `TS124QDM` 1600×2560 60 Hz DSC 1.1 panel, 4 hardware planes) with Adreno 642L acceleration and `simple-framebuffer` fallback; auto-rotate |
-| Brightness | Native DSI LP-mode 12-bit PWM backlight (`/sys/class/backlight/ae94000.dsi.0`) with WRCTRLD/CABC enabled, GNOME slider persistence, and calibrated ambient-light (ALS) adaptive brightness via `iio-sensor-proxy` |
-| Touch, S Pen | Working (FT8203 userspace touch + Wacom W9021 S Pen). Single/double-tap touch-to-wake in Display Sleep; GNOME 48 stale pen hover worked around by `gts7fe-penpark` ([docs/SPEN-HOVER.md](docs/SPEN-HOVER.md)) |
-| Wi-Fi, Bluetooth | Working (WCN6750). Configurable Bluetooth/USB/volume wake policies (`/etc/gts7fe-power/wake.json`) |
-| Speakers, microphone | Working, 16-bit |
-| Cameras | Rear 8 MP with autofocus, front 5 MP, via libcamera and the SCAM app |
-| GPS, accelerometer, light sensor | Working |
-| Charging | 9 V USB PD with Samsung's limits, configurable charge limits (70/80/85/90/100%) with hysteresis, `full-once` override, and SM5714 `ENQ4FET=0` external-power operation with charging inhibited |
-| Sleep & Power | Six operating profiles (`ultra-low-power` through `extra-performance`), automatic policy + Adaptive Efficiency (`s7fe-power`), selectable `display` / `regular` / `deep` sleep states, true screen-off awake at ~0.64 W, and `s2idle` RTC-wake verified with 0 spurious wakes |
-| USB-C | Device and host mode (hub, flash drive, keyboard, mouse, gamepad with rumble tested) |
-| USB 3 | SuperSpeed (5 Gb/s) in both plug directions, device and host. See [docs/USB3.md](docs/USB3.md) for numbers, limits and untested cases |
-| microSD, volume keys, CPU/L3 scaling | Working. Dynamic EPSS L3 scaling (1190-1517 MHz), high-res timers, ThinLTO, zstd zram + MGLRU, power profiles and `s7fe-game-boost`; see [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
-
-Work in progress (not working yet): USB-C DisplayPort video out, kernel-level FT8203 touch driver with suspend-level gesture wake, and safe `qcom-rpmhpd` / NoC `sync_state()` DDR scaling (currently held by 4 consumers because global sync collapses DRAM bandwidth).
+| Part | Status | Notes |
+|---|---|---|
+| Display | Working (60 Hz) | Native Qualcomm DRM/MSM (`msm_dpu` + `ae94000.dsi` + `FT8203` BOE `TS124QDM` 1600×2560 60 Hz DSC 1.1, 4 hardware planes) with Adreno 642L acceleration, Mutter udev preference, and `simple-framebuffer` fallback; auto-rotate. Only 60 Hz verified; see [docs/DISPLAY.md](docs/DISPLAY.md) |
+| Brightness & ALS | Working | Native DSI LP-mode 12-bit PWM backlight (`/sys/class/backlight/ae94000.dsi.0`) with WRCTRLD/CABC enabled, GNOME slider persistence, and calibrated ALS adaptive brightness via `iio-sensor-proxy` |
+| Touch, S Pen | Partially working | FT8203 userspace SPI touch + Wacom W9021 S Pen work; single/double-tap touch-to-wake works in **Display Sleep** only (suspend-level gesture wake requires an in-kernel FT8203 driver, not yet implemented). GNOME 48 stale pen hover worked around by `gts7fe-penpark` ([docs/SPEN-HOVER.md](docs/SPEN-HOVER.md)) |
+| Wi-Fi, Bluetooth | Working | WCN6750 Wi-Fi + Bluetooth; configurable Bluetooth/USB/volume wake policies (`/etc/gts7fe-power/wake.json`) |
+| Speakers, microphone | Working | 16-bit audio with Cirrus CS35L45/46 speaker protection |
+| Cameras | Working | Rear 8 MP with autofocus, front 5 MP, via libcamera and the SCAM app |
+| GPS, accelerometer, light sensor | Working | Modem GPS (`s7fe-gnssd`), orientation & ALS (`s7fe-sensord`) |
+| Charging & preservation | Working | 9 V USB PD with Samsung's limits, configurable charge limits (default 80%, 5% hysteresis), `full-once` override, and SM5714 `ENQ4FET=0` external-power operation with charging inhibited (not physical battery isolation); see [docs/POWER-MANAGEMENT.md](docs/POWER-MANAGEMENT.md) |
+| Power profiles & Sleep | Working (`s2idle`) | Six profiles (`extra-performance` through `extreme-battery-saver`), automatic policy + Adaptive Efficiency (`s7fe-power`), selectable `display` (0.64 W screen-off awake) / `regular` (`s2idle` + BT wake) / `deep` (`s2idle`, BT wake off; 15-min RTC-wake verified with 0 spurious wakes, ~0.31 ± 0.15 W). See [docs/POWER-MANAGEMENT.md](docs/POWER-MANAGEMENT.md) |
+| USB-C & USB 3 | Working | Device and host mode, SuperSpeed (5 Gb/s) in both plug directions ([docs/USB3.md](docs/USB3.md)) |
+| microSD, volume keys, CPU/L3 scaling | Working | Dynamic EPSS L3 scaling (1190–1517 MHz), high-res timers, ThinLTO, zstd zram + MGLRU, `CONFIG_NTSYNC`, and `s7fe-game-boost`; see [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
+| Dynamic DDR / NoC `sync_state()` | Experimental / Off | `dispcc` syncs (`state_synced=1`), but global `qcom-rpmhpd`/NoC `sync_state()` is held by 4 unvoted consumers because forcing it collapses DRAM bandwidth |
+| USB-C DisplayPort video out | Not implemented | Work in progress |
+| Suspend touch gesture wake & >60 Hz modes | Not implemented | Deferred to next engineering pass |
 
 Not tested: USB Ethernet with a cable (the adapter's network chip is detected), long sleeps with
-USB devices attached, multi-hour overnight battery drain.
+USB devices attached, multi-hour overnight battery drain. See [CHANGELOG.md](CHANGELOG.md) for the
+full list of recent changes.
 
 ## Layout
 

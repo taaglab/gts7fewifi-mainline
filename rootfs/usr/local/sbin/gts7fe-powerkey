@@ -26,7 +26,7 @@ LEVEL_ON = 125          # Samsung's default; the current level cannot be read
 LEVEL_OFF = 2           # lowest non-zero level (about 4 nit over black)
 LONG_PRESS = 1.2        # seconds
 STATE = Path('/run/gts7fe-powerkey.json')   # present while the screen is off
-USER, UID = 'tablet', 1000
+USER, UID = '@GTS7FE_USER@', @GTS7FE_UID@
 PROFILES = ('org.freedesktop.UPower.PowerProfiles',
             '/org/freedesktop/UPower/PowerProfiles',
             'org.freedesktop.UPower.PowerProfiles', 'ActiveProfile')
