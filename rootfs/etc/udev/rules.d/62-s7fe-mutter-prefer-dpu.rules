@@ -1,0 +1,7 @@
+# When native Qualcomm DRM/MSM (msm_dpu) is active, hide the bootloader
+# simple-framebuffer fallback from Mutter so GNOME sees a single built-in
+# display (DSI-1) and applies accelerometer auto-rotation and scaling to it.
+# If msm_dpu is absent (e.g., rollback to p3a), this rule does not fire and
+# simple-framebuffer remains active as the fallback display.
+ACTION!="remove", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="simple-framebuffer", TEST=="/sys/bus/platform/drivers/msm_dpu/ae01000.display-controller", TAG+="mutter-device-ignore"
+ACTION!="remove", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="msm_dpu", TAG+="mutter-device-preferred-primary"
