@@ -110,6 +110,43 @@ and the final Phase Three kernel + userspace:
 - **Balanced + `s7fe-game-boost` under 60 Hz load:** 4.2x faster frame completion (`10.6 -> 2.5 ms`
   p50) at virtually identical battery draw (`2.28-2.30 W` vs `2.28-2.29 W`).
 
+## FurMark on the Adreno 642L (investigation, one SM-T733 unit)
+
+FurMark 2.11 `furmark-gl` (native AArch64, no translation, no Flatpak) runs on **freedreno** (OpenGL
+4.6 compatibility, Mesa 26.1.6, renderer name `Adreno 7c+ Gen 3`, chip id 0x06030500). About 6-7 FPS
+at 1280x800 is **expected for this workload, not a regression or a bottleneck in the driver**:
+
+| Window | FPS (no shim) | GPU at 550 MHz |
+|---|---|---|
+| 320x200 | 9 | 99% |
+| 640x400 | 9 | 99% |
+| 1280x800 | 7 | 99% |
+| 1920x1200 | 5 | 99% |
+
+- **Not pixel-bound.** A 36x pixel range changes FPS by under 2x: roughly 100 ms per frame is
+  resolution-independent geometry/vertex work. The `furmark-knot-gl` demo runs at 2 FPS.
+- **Same as before the native display work.** 5.4 + Zink/Turnip (Mesa 25.0.7) recorded 9 FPS at
+  800x600 and 3 FPS at 1920x1080; 7.3.5 + freedreno gives 9 FPS at 640x400 and 5 FPS at 1920x1200.
+- **Not CPU, thermal, profile, memory-mode or compositor limited.** FurMark uses 4-5% of one core;
+  GPU 44-58 C against a 95 C passive trip point; Balanced, Performance and Extra Performance all give
+  7 FPS (the GPU ceiling is 550 MHz in all three); `FD_MESA_DEBUG=gmem` vs `nogmem` both 9 FPS (`nobin`
+  halves it); `--vsync 0` no change; backface culling (`--furmark-bfc 1`) +11%.
+- **The old GLX readback shim was costing ~30%.** The FurMark launcher preloaded
+  `s7fe-glx-readback.so` (written for 5.4 Zink/KGSL, where presenting was broken). It replaces
+  `glXSwapBuffers` with a blocking `glReadPixels`, a CPU flip and `XPutImage`. On mainline it is
+  unnecessary: without it the window displays correctly. Measured 5 -> 7 FPS at 1280x800 and the GPU
+  went from 89% to 99% busy. The FurMark launcher now loads it on 5.4.* kernels only
+  (`S7FE_FURMARK_SHIM=1` forces it).
+- **Vulkan (`furmark-vk`) is not usable.** At 1280x720 and 640x480 it raised Adreno faults
+  (`gpu fault ... hangcheck recover!`), each followed by about 20 s of stuttering desktop resets
+  (Turnip 26.1.6 on this kernel). No Vulkan FPS exists to compare, and Zink/Turnip was not re-run
+  for the same reason. Root cause is unresolved.
+- **Status:** FurMark OpenGL improved from about 5 to 7 FPS at 1280x800 (launcher change only). FurMark
+  Vulkan currently produces GPU faults and needs further investigation.
+- No comparable published FurMark 2 result for an Adreno 642L was found. Not measured: shader ALU
+  vs vertex split inside the GPU, DDR bandwidth counters (the GPU interconnect vote was a constant
+  8.37 GB/s peak, avg 0). No clock or voltage settings were changed.
+
 ## Overclocking ceilings and caveats
 
 - **CPU:** The SM7325 CPUCP firmware holds higher frequency tables (`2016 / 2611 / 3014.4 MHz`),

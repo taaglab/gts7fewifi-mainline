@@ -1,7 +1,7 @@
 # Load with: dconf load / < tablet-desktop.dconf
 
 [org/gnome/shell]
-enabled-extensions=['s7fe-tablet-keyboard@local', 'dash-to-panel@jderose9.github.com', 'appindicatorsupport@rgcjonas.gmail.com', 'desktop-at-login@s7fe.local', 's7fe-power-meter@s7fe.local', 'gjsosk@vishram1123.com', 's7fe-battery-status@local']
+enabled-extensions=['s7fe-tablet-keyboard@local', 'dash-to-panel@jderose9.github.com', 'appindicatorsupport@rgcjonas.gmail.com', 'desktop-at-login@s7fe.local', 's7fe-power-meter@s7fe.local', 'gjsosk@vishram1123.com', 's7fe-battery-status@local', 's7fe-power-modes@s7fe.local']
 
 [org/gnome/shell/extensions/dash-to-panel]
 animate-appicon-hover-animation-extent={'RIPPLE': 4, 'PLANK': 4, 'SIMPLE': 1}

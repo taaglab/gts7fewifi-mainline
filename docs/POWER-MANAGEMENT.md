@@ -20,6 +20,49 @@ This document covers the userspace energy-management stack installed by `./insta
 - **Manual override:** Choosing a profile explicitly switches policy to manual until `s7fe-power auto on` is run.
 - **Adaptive brightness (ALS):** Calibrated ambient-light curve via `net.hadess.SensorProxy` (`iio-sensor-proxy`), controllable via `s7fe-power als on|off`.
 
+### Quick Settings: all seven modes (`s7fe-power-modes@s7fe.local`)
+
+GNOME 48's Quick Settings "Power Mode" tile only knows the three standard profiles. The
+`s7fe-power-modes` extension extends that same tile (no extra control) to seven entries:
+**Automatic**, Extreme Battery Saver, Battery Saver, Adaptive Efficiency, Balanced, Performance and
+Extra Performance, each with its own icon.
+
+- **Display:** the tile subtitle always shows the profile actually running. The title reads
+  `Power · Auto` while the daemon is choosing and `Power Mode` once a manual selection is in force
+  (the tile is lit in that case). In the menu, `Automatic` is ticked in automatic mode with a dot on
+  the profile the daemon picked; with a manual selection, that profile is ticked. The header shows the
+  daemon's own transition reason (`TransitionReason`).
+- **Single policy:** the extension only calls `SetProfile` / `SetAutoMode` on `org.s7fe.PowerManager`
+  (exactly what `s7fe-power set` / `auto` call) and listens to its `PropertiesChanged`. It never
+  writes the standard `ActiveProfile`, so `power-profiles-daemon` clients are unaffected. Changes
+  from the CLI, GNOME or other apps, and automatic transitions, appear live.
+- **Tile tap:** returns to Automatic when a manual selection is active; otherwise selects the last
+  manual choice (default Performance).
+- **Fallback:** if `org.s7fe.PowerManager` is absent the extension leaves the stock tile alone, and
+  disabling it restores the stock three-entry menu.
+
+Install (the rootfs copy puts it in `/usr/local/share/gnome-shell/extensions/`). A running Wayland
+shell only discovers new extensions at start-up, so log out and in (the tablet's session restarts
+itself):
+
+```sh
+sudo cp -r rootfs/usr/local/share/gnome-shell/extensions/s7fe-power-modes@s7fe.local \
+     /usr/local/share/gnome-shell/extensions/
+# as the desktop user: add it to the enabled list, then log out and in
+gnome-extensions enable s7fe-power-modes@s7fe.local   # works once the shell has seen it
+# or: gsettings set org.gnome.shell enabled-extensions "[... existing ..., 's7fe-power-modes@s7fe.local']"
+```
+
+Tested on one SM-T733 (GNOME Shell 48.7, with Dash to Panel): all seven GUI selections reached the
+daemon and its state matched; `s7fe-power set` and `auto off/on` updated the open menu; a
+policy-driven automatic transition updated the tile and menu; the standard `ActiveProfile` property
+still works and its 3-entry `Profiles` list is unchanged; stopping and restarting the service hid and
+then restored the tile without restarting the shell; disabling the extension restored the stock menu.
+Selecting Extreme Battery Saver applies its short dim/off/suspend timers, as the CLI does.
+
+**Not yet verified:** that the extension stays enabled across a full reboot, and selecting the modes
+by finger on the touchscreen (all testing used keyboard navigation of the real menu).
+
 ## 2. Battery Preservation & Charge Limiting (`gts7fe-chargectl`)
 
 Managed via `/etc/gts7fe-power/charge.json` and `s7fe-power charge ...`:
@@ -73,3 +116,10 @@ s7fe-power sleep-mode regular
 s7fe-power sleep-mode deep
 s7fe-power sleep
 ```
+
+## Known limitations and future work
+
+- GNOME extension `s7fe-power-modes` persistence across reboot is unverified.
+- Physical touchscreen selection of the extended power modes is untested.
+- Future engineering objectives: native touchscreen support, hardware gesture wake (suspend-level),
+  additional display refresh rates, dynamic DDR scaling, and further standby optimization.

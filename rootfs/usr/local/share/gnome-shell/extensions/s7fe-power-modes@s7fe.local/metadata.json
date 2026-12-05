@@ -1,0 +1,7 @@
+{
+  "uuid": "s7fe-power-modes@s7fe.local",
+  "name": "S7 FE Power Modes",
+  "description": "Replaces the three-entry Quick Settings Power Mode menu with the tablet's seven modes (Automatic plus six profiles) from org.s7fe.PowerManager. Falls back to the stock menu if that service is absent.",
+  "shell-version": ["48"],
+  "version": 1
+}

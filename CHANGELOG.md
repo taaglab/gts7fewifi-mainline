@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-05 (later) — Quick Settings power modes and FurMark investigation
+
+- **`s7fe-power-modes@s7fe.local` GNOME Shell extension:** extends the stock Quick Settings "Power
+  Mode" tile to Automatic plus the six profiles, with live state, auto/manual indicators and icons. It
+  only calls `org.s7fe.PowerManager`; standard power-profiles-daemon API unchanged. See
+  `docs/POWER-MANAGEMENT.md`. Tested on one SM-T733, GNOME Shell 48.7.
+- **FurMark findings (`docs/PERFORMANCE.md`):** ~7 FPS at 1280x800 is the workload (fixed ~100 ms
+  per-frame geometry cost), not a regression; the legacy GLX readback shim cost ~30% on mainline and is
+  now 5.4-only. FurMark Vulkan faults the GPU (unresolved).
+- **Limitations:** extension reboot persistence and finger-tap selection are unverified. Future work: native
+  touchscreen, hardware gesture wake, more refresh rates, dynamic DDR scaling, further standby optimization.
+
 ## 2026-12-05 — Native DRM/MSM Display & Phase Four Energy Management
 
 ### Kernel & Device Tree
