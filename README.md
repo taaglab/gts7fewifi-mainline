@@ -22,23 +22,23 @@ TWRP, then Anthony Karantonis's Debian 13 on the 5.4 kernel, then this mainline 
 
 | Part | State |
 |---|---|
-| Display | GNOME on the boot loader's framebuffer (simpledrm) with Adreno acceleration; auto-rotate |
-| Brightness | Hardware backlight through GNOME's slider; the level survives screen off and reboot. Automatic brightness and sleep with the new power-button script not yet tested |
-| Touch, S Pen | Working. A GNOME 48 stale pen hover is worked around by `gts7fe-penpark` ([docs/SPEN-HOVER.md](docs/SPEN-HOVER.md)) |
-| Wi-Fi, Bluetooth | Working (WCN6750). Mouse can wake from sleep |
+| Display | Native Qualcomm DRM/MSM (`msm_dpu` + `ae94000.dsi` + `FT8203` BOE `TS124QDM` 1600×2560 60 Hz DSC 1.1 panel, 4 hardware planes) with Adreno 642L acceleration and `simple-framebuffer` fallback; auto-rotate |
+| Brightness | Native DSI LP-mode 12-bit PWM backlight (`/sys/class/backlight/ae94000.dsi.0`) with WRCTRLD/CABC enabled, GNOME slider persistence, and calibrated ambient-light (ALS) adaptive brightness via `iio-sensor-proxy` |
+| Touch, S Pen | Working (FT8203 userspace touch + Wacom W9021 S Pen). Single/double-tap touch-to-wake in Display Sleep; GNOME 48 stale pen hover worked around by `gts7fe-penpark` ([docs/SPEN-HOVER.md](docs/SPEN-HOVER.md)) |
+| Wi-Fi, Bluetooth | Working (WCN6750). Configurable Bluetooth/USB/volume wake policies (`/etc/gts7fe-power/wake.json`) |
 | Speakers, microphone | Working, 16-bit |
 | Cameras | Rear 8 MP with autofocus, front 5 MP, via libcamera and the SCAM app |
 | GPS, accelerometer, light sensor | Working |
-| Charging | 9 V USB PD with Samsung's limits |
-| Sleep | s2idle works (60 s RTC-wake verified with 0 spurious wakes); overnight drain not yet measured |
+| Charging | 9 V USB PD with Samsung's limits, configurable charge limits (70/80/85/90/100%) with hysteresis, `full-once` override, and SM5714 `ENQ4FET=0` external-power operation with charging inhibited |
+| Sleep & Power | Six operating profiles (`ultra-low-power` through `extra-performance`), automatic policy + Adaptive Efficiency (`s7fe-power`), selectable `display` / `regular` / `deep` sleep states, true screen-off awake at ~0.64 W, and `s2idle` RTC-wake verified with 0 spurious wakes |
 | USB-C | Device and host mode (hub, flash drive, keyboard, mouse, gamepad with rumble tested) |
 | USB 3 | SuperSpeed (5 Gb/s) in both plug directions, device and host. See [docs/USB3.md](docs/USB3.md) for numbers, limits and untested cases |
 | microSD, volume keys, CPU/L3 scaling | Working. Dynamic EPSS L3 scaling (1190-1517 MHz), high-res timers, ThinLTO, zstd zram + MGLRU, power profiles and `s7fe-game-boost`; see [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
 
-Work in progress (not working yet): video out and a real panel (display) driver.
+Work in progress (not working yet): USB-C DisplayPort video out, kernel-level FT8203 touch driver with suspend-level gesture wake, and safe `qcom-rpmhpd` / NoC `sync_state()` DDR scaling (currently held by 4 consumers because global sync collapses DRAM bandwidth).
 
 Not tested: USB Ethernet with a cable (the adapter's network chip is detected), long sleeps with
-USB devices attached, overnight battery drain.
+USB devices attached, multi-hour overnight battery drain.
 
 ## Layout
 
@@ -65,8 +65,10 @@ USB devices attached, overnight battery drain.
 | Backlight over a boot-loader-initialised DSI link, without a display driver | patch 0015 |
 | USB 3 plug orientation (PS5169 redriver) without an in-kernel Type-C port driver | patch 0016, `kernel/dts/usb3.dtsi` |
 | SM7325 dynamic EPSS L3 cache scaling (`0x90` vote + `get_bw`) | patch 0017 |
-| Performance profiles, prime-core idle fix, zstd zram + MGLRU and `s7fe-game-boost` | [docs/PERFORMANCE.md](docs/PERFORMANCE.md), `rootfs/usr/local/sbin/gts7fe-power-profiles`, `rootfs/usr/local/bin/s7fe-game-boost` |
-| SM5714 USB PD, charging, OTG from userspace | `rootfs/usr/local/sbin/gts7fe-chargectl` |
+| MSM DPU DSC width rounding & DSI short-vblank/clock fixes | patches 0018, 0019 |
+| Native FocalTech FT8203 BOE TS124QDM 1600×2560 DSC panel driver & DT | patch 0020, `kernel/dts/display-panel.dtsi` |
+| Energy management, 6 profiles, ALS adaptive brightness & selectable sleep/wake | [docs/PERFORMANCE.md](docs/PERFORMANCE.md), `rootfs/usr/local/sbin/gts7fe-power-profiles`, `rootfs/usr/local/sbin/gts7fe-powerd`, `rootfs/usr/local/sbin/gts7fe-powerkey`, `rootfs/usr/local/bin/s7fe-power`, `rootfs/usr/local/bin/s7fe-game-boost` |
+| SM5714 USB PD, charging, charge limits/hysteresis & OTG from userspace | `rootfs/usr/local/sbin/gts7fe-chargectl` |
 | GNOME 48 keeping a tablet pen's hover after it leaves range | `rootfs/usr/local/sbin/gts7fe-penpark` |
 | Sensor-hub orientation through iio-sensor-proxy's D-Bus API | `rootfs/usr/local/lib/s7fe-sensors/` |
 | GPS from the Qualcomm modem to GeoClue | `rootfs/usr/local/sbin/s7fe-gnssd` |
