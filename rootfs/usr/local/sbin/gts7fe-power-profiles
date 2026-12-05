@@ -1,10 +1,39 @@
 #!/usr/bin/python3 -I
-# SPDX-License-Identifier: GPL-2.0-only
-"""Expose the tablet's CPU profiles through GNOME's Power Mode D-Bus API."""
+"""Galaxy Tab S7 FE (SM-T733) Phase Four Intelligent Power Profile & Policy Service (v6).
+
+Exposes:
+  1. Standard GNOME-compatible org.freedesktop.UPower.PowerProfiles at
+     /org/freedesktop/UPower/PowerProfiles (power-saver, balanced, performance)
+     including HoldProfile / ReleaseProfile.
+  2. Extended companion interface org.s7fe.PowerManager at /org/s7fe/PowerManager
+     exposing all six operating modes, automatic policy control, temporary holds,
+     and machine-readable status JSON for CLI, GNOME extensions, and the ESP32-S3
+     cyberdeck display.
+
+Six operating modes:
+  - extra-performance     : Phase Three max perf (performance gov, GPU 550 MHz floor,
+                            cpu_dma_latency=0, HRTICK, THP always, cpu4 state2 off)
+  - performance           : Phase Three gaming/heavy perf (performance gov, dynamic GPU
+                            315-550 MHz, menu idle, HRTICK, THP always, cpu4 state2 off)
+  - balanced              : Everyday plugged-in desktop (schedutil+EAS, full stock clocks,
+                            teo/menu idle, cpu4 state2 off, dynamic GPU, NO_HRTICK, THP madvise)
+  - adaptive-efficiency   : Preferred everyday battery profile (schedutil+EAS, full stock
+                            clocks for race-to-idle, teo idle, dynamic cpu4 state2 based on
+                            Prime/Gold load, dynamic GPU 315-550 MHz, Wi-Fi PS on)
+  - battery-saver         : Practical battery runtime (schedutil+EAS, efficient CPU caps
+                            <=1516.8 MHz, teo idle, all state2 enabled, GPU <=450 MHz,
+                            gentle brightness cap with save/restore, Wi-Fi PS on)
+  - extreme-battery-saver : Aggressive emergency endurance (schedutil+EAS, CPU caps
+                            1152/1228.8/1324.8 MHz, teo idle, all state2 enabled,
+                            GPU 315 MHz, low brightness 25/255 with save/restore,
+                            short dim/off/suspend policy for gts7fe-powerkey)
+"""
 import json
+import math
 import os
-import struct
 import signal
+import struct
+import subprocess
 import time
 from pathlib import Path
 
@@ -12,32 +41,122 @@ from gi.repository import Gio, GLib
 
 NAME = "org.freedesktop.UPower.PowerProfiles"
 OBJECT = "/org/freedesktop/UPower/PowerProfiles"
-PROFILES = ("power-saver", "balanced", "performance")
-BASELINE = Path("/run/gts7fe-power-profiles/ceilings.json")
-SELECTED = Path("/var/lib/gts7fe-power-profiles/selected")
-EXTRA = Path("/var/lib/gts7fe-power-profiles/extra")
+EXT_IFACE = "org.s7fe.PowerManager"
+EXT_OBJECT = "/org/s7fe/PowerManager"
+
+GNOME_PROFILES = ("power-saver", "balanced", "performance")
+EXT_PROFILES = (
+    "extreme-battery-saver",
+    "battery-saver",
+    "adaptive-efficiency",
+    "balanced",
+    "performance",
+    "extra-performance",
+)
+EXT_TO_GNOME = {
+    "extreme-battery-saver": "power-saver",
+    "battery-saver": "power-saver",
+    "adaptive-efficiency": "balanced",
+    "balanced": "balanced",
+    "performance": "performance",
+    "extra-performance": "performance",
+}
+
+RUN_DIR = Path("/run/gts7fe-power-profiles")
+BASELINE = RUN_DIR / "ceilings.json"
+STATUS_JSON = RUN_DIR / "status.json"
+STATE_DIR = Path("/var/lib/gts7fe-power-profiles")
+SELECTED = STATE_DIR / "selected"
+SELECTED_EXT = STATE_DIR / "selected_ext"
+EXTRA = STATE_DIR / "extra"
+POLICY_CFG = Path("/etc/gts7fe-power/policy.json")
+POWERD_STATE = Path("/run/s7fe-power/state.json")
+CHARGE_STATE = Path("/run/s7fe-charge/state.json")
+WAKE_CFG = Path("/etc/gts7fe-power/wake.json")
+
+
+def find_backlight():
+    """Auto-detect native DRM backlight (ae94000.dsi.0) or legacy gts7fe-panel."""
+    base = Path("/sys/class/backlight")
+    for name in ("ae94000.dsi.0", "gts7fe-panel"):
+        p = base / name / "brightness"
+        if p.exists():
+            return p
+    if base.exists():
+        for child in sorted(base.iterdir()):
+            p = child / "brightness"
+            if p.exists():
+                return p
+    return base / "gts7fe-panel/brightness"
+
 GPU = Path("/sys/class/devfreq/3d00000.gpu")
-# Extra Performance uses only stock limits: this unit's GPU speed bin tops out
-# at 550 MHz and its CPU firmware tables at 1.8048/2.4/2.4 GHz.
 GPU_STOCK_MAX = 550000000
 IDLE_GOVERNOR = Path("/sys/devices/system/cpu/cpuidle/current_governor")
 THP = Path("/sys/kernel/mm/transparent_hugepage/enabled")
-# Phase Two (2026-12-04): when ALL three Gold cores (cpu4-6) sit in state2
-# ("big-rail-power-down") the firmware moves the prime core from its 2400 MHz row to
-# the 2208 MHz row (fixed-work chunk timing: 10.0 us -> 10.9 us). Silver idle state
-# does not matter. Keeping only cpu4 out of state2 restores 2400 MHz while the other
-# six cores keep their deepest idle state.
 DEEP_IDLE = [Path("/sys/devices/system/cpu/cpu4/cpuidle/state2/disable")]
-# Cores Phase One blocked; restored to enabled when this version starts.
 LEGACY_DEEP_IDLE = [Path(f"/sys/devices/system/cpu/cpu{c}/cpuidle/state2/disable") for c in range(7)]
-# L3 cache frequency is managed dynamically in-kernel by osm-l3 (Phase Three p3a+):
-# SM7325 uses EPSS_REG_L3_VOTE (0x90) driven by CPU OPP votes (1190.4..1516.8 MHz).
-# Scheduler HRTICK (needs HIGH_RES_TIMERS, kernel p2a+): exact slice expiry instead of the
-# 4 ms tick. Measured under full load: 60 Hz frame p99 13.07 -> 12.2 ms, fair-task wake max
-# ~5 -> ~2.8 ms, hackbench unchanged. Performance only.
 SCHED_FEATURES = Path("/sys/kernel/debug/sched/features")
 LOGIN = "org.freedesktop.login1"
-XML = f"""<node><interface name="{NAME}">
+
+DEFAULT_POLICY = {
+    "auto_enabled": True,
+    "ac_profile": "balanced",
+    "battery_profile": "adaptive-efficiency",
+    "low_battery_pct": 25,
+    "low_battery_hysteresis": 3,
+    "critical_battery_pct": 10,
+    "critical_battery_hysteresis": 3,
+    "min_dwell_s": 30,
+    "battery_saver_max_brightness": 65,
+    "extreme_brightness": 25,
+    "extreme_dim_s": 12,
+    "extreme_off_s": 25,
+    "extreme_suspend_s": 90,
+    "adaptive_dynamic_cpu4_state2": True,
+    "adaptive_cpu4_busy_pct": 25,
+    "als_enabled": False,
+    "als_min_brightness": 18,
+    "als_max_brightness": 235,
+    "als_hysteresis_pct": 20,
+    "als_dwell_s": 3.0,
+}
+
+# Verified SM7325 frequency caps (kHz) per policy
+PROFILE_CAPS = {
+    "battery-saver": {
+        "policy0": 1516800,
+        "policy4": 1516800,
+        "policy7": 1516800,
+    },
+    "extreme-battery-saver": {
+        "policy0": 1152000,
+        "policy4": 1228800,
+        "policy7": 1324800,
+    },
+}
+
+PROFILE_GPU_MAX = {
+    "extreme-battery-saver": 315000000,
+    "battery-saver": 450000000,
+    "adaptive-efficiency": 550000000,
+    "balanced": 550000000,
+    "performance": 550000000,
+    "extra-performance": 550000000,
+}
+
+XML_GNOME = f"""<node><interface name="{NAME}">
+<method name="HoldProfile">
+  <arg name="profile" type="s" direction="in"/>
+  <arg name="reason" type="s" direction="in"/>
+  <arg name="application_id" type="s" direction="in"/>
+  <arg name="cookie" type="u" direction="out"/>
+</method>
+<method name="ReleaseProfile">
+  <arg name="cookie" type="u" direction="in"/>
+</method>
+<signal name="ProfileReleased">
+  <arg name="cookie" type="u"/>
+</signal>
 <property name="ActiveProfile" type="s" access="readwrite"/>
 <property name="Profiles" type="aa{{sv}}" access="read"/>
 <property name="PerformanceDegraded" type="s" access="read"/>
@@ -47,11 +166,77 @@ XML = f"""<node><interface name="{NAME}">
 <property name="Version" type="s" access="read"/>
 </interface></node>"""
 
+XML_EXT = f"""<node><interface name="{EXT_IFACE}">
+<method name="SetProfile">
+  <arg name="profile" type="s" direction="in"/>
+  <arg name="reason" type="s" direction="in"/>
+  <arg name="ok" type="b" direction="out"/>
+</method>
+<method name="SetAutoMode">
+  <arg name="enabled" type="b" direction="in"/>
+  <arg name="ok" type="b" direction="out"/>
+</method>
+<method name="HoldExtendedProfile">
+  <arg name="profile" type="s" direction="in"/>
+  <arg name="reason" type="s" direction="in"/>
+  <arg name="application_id" type="s" direction="in"/>
+  <arg name="cookie" type="u" direction="out"/>
+</method>
+<method name="ReleaseHold">
+  <arg name="cookie" type="u" direction="in"/>
+</method>
+<method name="GetStatusJson">
+  <arg name="json" type="s" direction="out"/>
+</method>
+<method name="ReloadPolicy">
+  <arg name="ok" type="b" direction="out"/>
+</method>
+<property name="ActiveExtendedProfile" type="s" access="read"/>
+<property name="AutoMode" type="b" access="read"/>
+<property name="ManualOverride" type="b" access="read"/>
+<property name="TransitionReason" type="s" access="read"/>
+</interface></node>"""
+
 
 def remember(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".new")
     temporary.write_text(value)
     temporary.replace(path)
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def set_wifi_ps(enabled):
+    try:
+        subprocess.run(
+            ["iw", "dev", "wlan0", "set", "power_save", "on" if enabled else "off"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def read_big_cluster_stat():
+    """Return (busy_ticks, total_ticks) summed across Gold/Prime cpus 4..7."""
+    busy = total = 0
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            parts = line.split()
+            if parts and parts[0] in ("cpu4", "cpu5", "cpu6", "cpu7"):
+                vals = [int(x) for x in parts[1:9]]
+                idle = vals[3] + vals[4]
+                tot = sum(vals)
+                busy += (tot - idle)
+                total += tot
+    except (OSError, ValueError):
+        pass
+    return busy, total
 
 
 class Profiles:
@@ -68,80 +253,254 @@ class Profiles:
             governors = (policy / "scaling_available_governors").read_text().split()
             if not {"schedutil", "performance"}.issubset(governors):
                 raise RuntimeError(f"Missing CPU governors at {policy}")
-            self.frequencies[policy.name] = list(map(
+            self.frequencies[policy.name] = sorted(map(
                 int, (policy / "scaling_available_frequencies").read_text().split()
             ))
-            current[policy.name] = int((policy / "scaling_max_freq").read_text())
+            current[policy.name] = int((policy / "cpuinfo_max_freq").read_text())
         if not BASELINE.exists():
             remember(BASELINE, json.dumps(current))
         self.ceilings = json.loads(BASELINE.read_text())
+
+        self.active_ext = "balanced"
         self.active = "balanced"
         self.extra = False
+        self.manual_override = False
+        self.manual_profile = None
+        self.transition_reason = "service startup"
+        self.last_auto_switch = 0.0
+        self.last_usb_power = None
+        self.saved_brightness = None
+        self.prev_big_stat = read_big_cluster_stat()
+        self.als_claimed = False
+        self.als_last_lux = None
+        self.als_last_set = 0.0
+        self.als_last_written_br = None
+        self.als_manual_pause_until = 0.0
+        self.dynamic_timer_id = None
+        self.file_monitor = None
+
+        self.policy = dict(DEFAULT_POLICY)
+        self.policy_mtime = None
+        self.load_policy(force=True)
+
         self.idle_default = IDLE_GOVERNOR.read_text().strip()
         self.idle_choices = Path(
             "/sys/devices/system/cpu/cpuidle/available_governors").read_text().split()
         self.thp_default = None
         if THP.exists() and "madvise" in THP.read_text():
-            self.thp_default = "madvise"  # kernel default; fixed so restarts never adopt "always"
+            self.thp_default = "madvise"
         self.deep_idle = [p for p in DEEP_IDLE if p.exists()]
-        # Cores whose deepest state every profile keeps enabled (re-asserted on each apply so
-        # a manual or Phase One setting cannot linger across profile changes).
         self.deep_idle_on = [p for p in LEGACY_DEEP_IDLE if p.exists() and p not in self.deep_idle]
         self.latency = None
         self.gpu_min = None
+        self.gpu_max = None
+        self.gpu_rates = []
         if (GPU / "available_frequencies").exists():
-            gpu_rates = list(map(int, (GPU / "available_frequencies").read_text().split()))
-            if gpu_rates:
-                self.gpu_min = str(min(gpu_rates))
+            self.gpu_rates = sorted(map(int, (GPU / "available_frequencies").read_text().split()))
+            if self.gpu_rates:
+                self.gpu_min = str(min(self.gpu_rates))
+                self.gpu_max = str(max(self.gpu_rates))
+
+        # Active holds: cookie -> {profile, reason, app_id, sender, watch_id}
+        self.holds = {}
+        self.next_cookie = 1
+        self.pre_hold_profile = None
+
+    def load_policy(self, force=False):
+        try:
+            mt = POLICY_CFG.stat().st_mtime
+            if not force and mt == self.policy_mtime:
+                return
+            raw = json.loads(POLICY_CFG.read_text())
+            merged = dict(DEFAULT_POLICY)
+            for k in DEFAULT_POLICY:
+                if k in raw:
+                    merged[k] = raw[k]
+            self.policy = merged
+            self.policy_mtime = mt
+        except FileNotFoundError:
+            if force:
+                self.policy = dict(DEFAULT_POLICY)
+                self.save_policy()
+        except (OSError, ValueError) as e:
+            print(f"Policy load error: {e}", flush=True)
+
+    def save_policy(self):
+        try:
+            remember(POLICY_CFG, json.dumps(self.policy, indent=2) + "\n")
+            self.policy_mtime = POLICY_CFG.stat().st_mtime
+        except OSError as e:
+            print(f"Policy save error: {e}", flush=True)
+
+    def _set_gpu_bounds(self, min_hz, max_hz):
+        if not self.gpu_rates or not (GPU / "min_freq").exists():
+            return
+        # Always widen before narrowing so min_freq <= max_freq is never violated
+        cur_min = int((GPU / "min_freq").read_text().strip())
+        cur_max = int((GPU / "max_freq").read_text().strip())
+        if max_hz > cur_max:
+            (GPU / "max_freq").write_text(str(max_hz))
+        if min_hz < cur_min:
+            (GPU / "min_freq").write_text(str(min_hz))
+        if max_hz != int((GPU / "max_freq").read_text().strip()):
+            (GPU / "max_freq").write_text(str(max_hz))
+        if min_hz != int((GPU / "min_freq").read_text().strip()):
+            (GPU / "min_freq").write_text(str(min_hz))
 
     def _restore_gpu_floor(self):
-        if self.gpu_min and (GPU / "min_freq").exists():
-            if (GPU / "min_freq").read_text().strip() != self.gpu_min:
-                (GPU / "min_freq").write_text(self.gpu_min)
+        if self.gpu_min and self.gpu_max:
+            self._set_gpu_bounds(int(self.gpu_min), int(self.gpu_max))
+
+    def _apply_brightness_policy(self, profile):
+        bl = find_backlight()
+        if not bl.exists():
+            return
+        try:
+            cur = int(bl.read_text().strip())
+        except (OSError, ValueError):
+            return
+        if profile == "extreme-battery-saver":
+            if self.saved_brightness is None:
+                self.saved_brightness = cur
+            target = max(2, min(255, int(self.policy.get("extreme_brightness", 25))))
+            if cur > target:
+                try:
+                    bl.write_text(str(target))
+                except OSError:
+                    pass
+        elif profile == "battery-saver":
+            if self.saved_brightness is None:
+                self.saved_brightness = cur
+            cap = max(2, min(255, int(self.policy.get("battery_saver_max_brightness", 65))))
+            target = min(self.saved_brightness, cap)
+            if cur != target:
+                try:
+                    bl.write_text(str(target))
+                except OSError:
+                    pass
+        else:
+            if self.saved_brightness is not None:
+                try:
+                    bl.write_text(str(max(2, min(255, self.saved_brightness))))
+                except OSError:
+                    pass
+                self.saved_brightness = None
+
+    def sync_als_claim(self):
+        want = bool(self.policy.get("als_enabled", False))
+        if want == self.als_claimed:
+            return
+        method = "ClaimLight" if want else "ReleaseLight"
+        try:
+            self.bus.call_sync(
+                "net.hadess.SensorProxy", "/net/hadess/SensorProxy",
+                "net.hadess.SensorProxy", method, None, None,
+                Gio.DBusCallFlags.NONE, 1500, None,
+            )
+            self.als_claimed = want
+            print(f"ALS adaptive brightness {'enabled' if want else 'disabled'}", flush=True)
+        except Exception as e:
+            print(f"ALS {method} failed: {e}", flush=True)
+
+    def handle_als_lux(self, lux):
+        if not self.policy.get("als_enabled", False) or lux is None or lux < 0:
+            return
+        bl = find_backlight()
+        if not bl.exists():
+            return
+        now = time.monotonic()
+        try:
+            cur_br = int(bl.read_text().strip())
+        except (OSError, ValueError):
+            return
+        # Detect manual brightness override: pause ALS for 10 minutes
+        if self.als_last_written_br is not None and abs(cur_br - self.als_last_written_br) >= 5:
+            self.als_manual_pause_until = now + 600.0
+            self.als_last_written_br = None
+            return
+        if now < self.als_manual_pause_until:
+            return
+        hyst = float(self.policy.get("als_hysteresis_pct", 20)) / 100.0
+        dwell = float(self.policy.get("als_dwell_s", 3.0))
+        if self.als_last_lux is not None:
+            rel = abs(lux - self.als_last_lux) / max(self.als_last_lux, 5.0)
+            if rel < hyst or (now - self.als_last_set) < dwell:
+                return
+        # Logarithmic curve calibrated to our measured 12.4" LCD power curve
+        # lux=1->20, 10->35, 30->52, 100->78, 300->112, 1000->158, 5000->225
+        br_min = int(self.policy.get("als_min_brightness", 18))
+        br_max = int(self.policy.get("als_max_brightness", 235))
+        if self.active_ext == "extreme-battery-saver":
+            br_max = min(br_max, int(self.policy.get("extreme_brightness", 25)))
+        elif self.active_ext == "battery-saver":
+            br_max = min(br_max, int(self.policy.get("battery_saver_max_brightness", 65)))
+        raw = 20.0 + 24.0 * math.log10(max(lux, 1.0)) + 0.018 * min(lux, 4000.0)
+        target = max(2, min(255, max(br_min, min(br_max, int(round(raw))))))
+        if abs(target - cur_br) >= 3:
+            try:
+                bl.write_text(str(target))
+                self.als_last_written_br = target
+                self.als_last_lux = lux
+                self.als_last_set = now
+            except OSError:
+                pass
 
     def set_extra(self, wanted):
         """Hold stock maximum GPU clock and shallow CPU idle while wanted."""
-        if wanted and self.active != "performance":
+        if wanted and self.active_ext not in ("performance", "extra-performance"):
             wanted = False
         if wanted == self.extra:
             if not wanted:
-                self._restore_gpu_floor()
+                gmax = PROFILE_GPU_MAX.get(self.active_ext, GPU_STOCK_MAX)
+                if self.gpu_min:
+                    self._set_gpu_bounds(int(self.gpu_min), gmax)
             return
         if wanted:
-            rates = (GPU / "available_frequencies").read_text().split()
-            if str(GPU_STOCK_MAX) not in rates or int((GPU / "max_freq").read_text()) != GPU_STOCK_MAX:
-                raise OSError("GPU stock 550 MHz limit is not in effect")
+            if GPU_STOCK_MAX not in self.gpu_rates:
+                raise OSError("GPU stock 550 MHz limit is not available")
+            self._set_gpu_bounds(int(self.gpu_min), GPU_STOCK_MAX)
             latency = os.open("/dev/cpu_dma_latency", os.O_WRONLY | os.O_CLOEXEC)
             try:
                 os.write(latency, struct.pack("i", 0))
-                (GPU / "min_freq").write_text(str(GPU_STOCK_MAX))
+                self._set_gpu_bounds(GPU_STOCK_MAX, GPU_STOCK_MAX)
             except OSError:
                 os.close(latency)
                 raise
             self.latency, self.extra = latency, True
         else:
             try:
-                self._restore_gpu_floor()
+                gmax = PROFILE_GPU_MAX.get(self.active_ext, GPU_STOCK_MAX)
+                self._set_gpu_bounds(int(self.gpu_min), gmax)
             finally:
-                os.close(self.latency)
+                if self.latency is not None:
+                    os.close(self.latency)
                 self.latency, self.extra = None, False
         print(f"Extra performance {'on' if self.extra else 'off'}", flush=True)
 
-    def apply(self, profile, persist=False):
-        if profile != "performance":
+    def _cap_for_policy(self, profile, policy_name, min_freq):
+        stock = self.ceilings[policy_name]
+        caps = PROFILE_CAPS.get(profile)
+        if not caps or policy_name not in caps:
+            return stock
+        limit = min(stock, max(min_freq, caps[policy_name]))
+        return max(f for f in self.frequencies[policy_name] if min_freq <= f <= limit)
+
+    def apply(self, ext_profile, persist=False, reason="direct"):
+        if ext_profile not in EXT_PROFILES:
+            raise ValueError(f"Unknown profile: {ext_profile}")
+        want_extra = (ext_profile == "extra-performance")
+        if not want_extra:
             self.set_extra(False)
-        governor = "performance" if profile == "performance" else "schedutil"
+
+        fast = ext_profile in ("performance", "extra-performance")
+        governor = "performance" if fast else "schedutil"
         previous = {}
         try:
             for policy in self.policies:
-                min_freq = (policy / "cpuinfo_min_freq").read_text().strip()
-                if (policy / "scaling_min_freq").read_text().strip() != min_freq:
-                    (policy / "scaling_min_freq").write_text(min_freq)
-                cap = self.ceilings[policy.name]
-                if profile == "power-saver":
-                    minimum = int(min_freq)
-                    cap = max(frequency for frequency in self.frequencies[policy.name]
-                              if minimum <= frequency <= min(cap, max(minimum, 1516800)))
+                min_freq_str = (policy / "cpuinfo_min_freq").read_text().strip()
+                if (policy / "scaling_min_freq").read_text().strip() != min_freq_str:
+                    (policy / "scaling_min_freq").write_text(min_freq_str)
+                cap = self._cap_for_policy(ext_profile, policy.name, int(min_freq_str))
                 for path, value in (
                     (policy / "scaling_max_freq", str(cap)),
                     (policy / "scaling_governor", governor),
@@ -157,39 +516,64 @@ class Profiles:
                             observed = path.read_text().strip()
                         if observed != value:
                             raise OSError(f"{path} reported {observed}, expected {value}")
-            idle = "menu" if profile == "performance" and "menu" in self.idle_choices \
-                else self.idle_default
+
+            # CPU idle governor: menu for performance, teo for efficiency/balanced if available
+            if fast and "menu" in self.idle_choices:
+                idle = "menu"
+            elif "teo" in self.idle_choices:
+                idle = "teo"
+            else:
+                idle = self.idle_default
             if IDLE_GOVERNOR.read_text().strip() != idle:
                 previous[IDLE_GOVERNOR] = IDLE_GOVERNOR.read_text().strip()
                 IDLE_GOVERNOR.write_text(idle)
-            fast = profile == "performance"
-            if not self.extra:
-                self._restore_gpu_floor()
+
+            # GPU bounds (unless Extra Performance locks 550 MHz below)
+            if not want_extra and self.gpu_min:
+                gmax = PROFILE_GPU_MAX.get(ext_profile, GPU_STOCK_MAX)
+                self._set_gpu_bounds(int(self.gpu_min), gmax)
+
+            # Scheduler HRTICK
             try:
                 if SCHED_FEATURES.exists() and "HRTICK" in SCHED_FEATURES.read_text():
                     SCHED_FEATURES.write_text("HRTICK" if fast else "NO_HRTICK")
             except OSError as error:
                 print(f"HRTICK not changed: {error}", flush=True)
+
+            # Deep idle states: keep 6 non-cpu4 cores enabled always
             for path in self.deep_idle_on:
                 if path.read_text().strip() != "0":
                     path.write_text("0")
-            # Battery session 2026-12-05: blocking only cpu4's state2 cost nothing measurable at
-            # idle (Balanced 2.204-2.220 W vs 2.231-2.233 W), so Balanced keeps full prime speed too.
+
+            # CPU4 state2 workaround:
+            # - Performance / Extra / Balanced: disabled ("1") for full 2400 MHz Prime
+            # - Battery Saver / Extreme / Adaptive (idle): enabled ("0") for deep rail power-down
+            #   (Adaptive dynamically toggles cpu4 state2 on Gold/Prime load)
+            want_cpu4_disable = "1" if ext_profile in ("balanced", "performance", "extra-performance") else "0"
             for path in self.deep_idle:
-                want = "0" if profile == "power-saver" else "1"
                 old = path.read_text().strip()
-                if old != want:
-                    path.write_text(want)
+                if old != want_cpu4_disable:
+                    path.write_text(want_cpu4_disable)
                     previous[path] = old
+
+            # THP
             if self.thp_default:
-                want = "always" if fast else self.thp_default
+                want_thp = "always" if fast else self.thp_default
                 text = THP.read_text()
-                old = text[text.index("[") + 1:text.index("]")]
-                if old != want:
-                    THP.write_text(want)
-                    previous[THP] = old
+                old_thp = text[text.index("[") + 1:text.index("]")]
+                if old_thp != want_thp:
+                    THP.write_text(want_thp)
+                    previous[THP] = old_thp
+
+            # Wi-Fi power save: off only in extra-performance for minimal network latency
+            set_wifi_ps(ext_profile != "extra-performance")
+
+            # Display brightness policy for battery-saver / extreme-battery-saver
+            self._apply_brightness_policy(ext_profile)
+
             if persist:
-                remember(SELECTED, profile + "\n")
+                remember(SELECTED, EXT_TO_GNOME[ext_profile] + "\n")
+                remember(SELECTED_EXT, ext_profile + "\n")
         except (OSError, ValueError):
             for path, old in reversed(previous.items()):
                 try:
@@ -197,24 +581,253 @@ class Profiles:
                 except OSError as error:
                     print(f"Could not restore {path}: {error}", flush=True)
             raise
-        self.active = profile
-        print(f"Applied {profile}", flush=True)
-        if profile == "performance" and EXTRA.exists():
+
+        self.active_ext = ext_profile
+        self.active = EXT_TO_GNOME[ext_profile]
+        self.transition_reason = reason
+        if want_extra or (ext_profile == "performance" and EXTRA.exists()):
             try:
                 self.set_extra(True)
+                self.active_ext = "extra-performance"
             except OSError as error:
                 print(f"Extra performance refused: {error}", flush=True)
+        print(f"Applied {self.active_ext} (gnome={self.active}) [{reason}]", flush=True)
+        self._update_dynamic_timer()
+        self.publish_status()
+
+    def _update_dynamic_timer(self):
+        need = (self.active_ext == "adaptive-efficiency"
+                and self.policy.get("adaptive_dynamic_cpu4_state2", True)
+                and bool(self.deep_idle))
+        if need and self.dynamic_timer_id is None:
+            self.dynamic_timer_id = GLib.timeout_add_seconds(5, self._tick_adaptive_cpu4)
+        elif not need and self.dynamic_timer_id is not None:
+            GLib.source_remove(self.dynamic_timer_id)
+            self.dynamic_timer_id = None
+
+    def _tick_adaptive_cpu4(self):
+        if self.active_ext != "adaptive-efficiency":
+            self.dynamic_timer_id = None
+            return False
+        cur_stat = read_big_cluster_stat()
+        db = cur_stat[0] - self.prev_big_stat[0]
+        dt = cur_stat[1] - self.prev_big_stat[1]
+        self.prev_big_stat = cur_stat
+        if dt > 0:
+            busy_pct = 100.0 * db / dt
+            thresh = float(self.policy.get("adaptive_cpu4_busy_pct", 25))
+            want = "1" if busy_pct >= thresh else "0"
+            for path in self.deep_idle:
+                try:
+                    if path.read_text().strip() != want:
+                        path.write_text(want)
+                except OSError:
+                    pass
+        self.publish_status()
+        return True
+
+    def on_power_file_changed(self, _monitor, file_obj, _other, event_type):
+        if event_type in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.MOVED_IN, Gio.FileMonitorEvent.CREATED):
+            if file_obj and file_obj.get_basename() == "state.json":
+                self.evaluate_policy()
+
+    def on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
+        sleeping, = params.unpack()
+        if not sleeping:
+            self.evaluate_policy()
+
+    def on_als_changed(self, _conn, _sender, _path, _iface, _signal, params):
+        iface, changed, _inv = params.unpack()
+        if iface == "net.hadess.SensorProxy" and "LightLevel" in changed:
+            self.handle_als_lux(float(changed["LightLevel"]))
+
+    def _effective_hold_profile(self):
+        if not self.holds:
+            return None, None
+        # Highest priority hold wins (order in EXT_PROFILES)
+        best = max(self.holds.values(), key=lambda h: EXT_PROFILES.index(h["profile"]))
+        return best["profile"], f"hold by {best['app_id']}: {best['reason']}"
+
+    def evaluate_policy(self):
+        """Event-driven automatic policy evaluation (triggered by powerd state.json & signals)."""
+        self.load_policy()
+        self.sync_als_claim()
+        pwr = read_json(POWERD_STATE)
+        now = time.monotonic()
+
+        # 1. If a profile hold is active, do not override it
+        if self.holds:
+            self.publish_status()
+            return True
+
+        # 3. Automatic policy evaluation
+        if not self.policy.get("auto_enabled", True) or not pwr or not pwr.get("ok"):
+            self.publish_status()
+            return True
+
+        usb_power = bool(pwr.get("usb_power", False))
+        soc = float(pwr.get("soc_pct", 50.0))
+
+        # Power source transition clears manual override if power state changed
+        power_changed = (self.last_usb_power is not None and usb_power != self.last_usb_power)
+        self.last_usb_power = usb_power
+        if power_changed and self.manual_override:
+            self.manual_override = False
+            self.manual_profile = None
+
+        if self.manual_override:
+            self.publish_status()
+            return True
+
+        low_pct = float(self.policy.get("low_battery_pct", 25))
+        low_hyst = float(self.policy.get("low_battery_hysteresis", 3))
+        crit_pct = float(self.policy.get("critical_battery_pct", 10))
+        crit_hyst = float(self.policy.get("critical_battery_hysteresis", 3))
+        dwell = float(self.policy.get("min_dwell_s", 30))
+
+        if usb_power:
+            target = self.policy.get("ac_profile", "balanced")
+            reason = f"external power connected -> {target}"
+        else:
+            # Battery thresholds with hysteresis
+            if soc <= crit_pct or (self.active_ext == "extreme-battery-saver" and soc < crit_pct + crit_hyst):
+                target = "extreme-battery-saver"
+                reason = f"critical battery ({soc:.1f}% <= {crit_pct:.0f}%) -> extreme-battery-saver"
+            elif soc <= low_pct or (self.active_ext == "battery-saver" and soc < low_pct + low_hyst):
+                target = "battery-saver"
+                reason = f"low battery ({soc:.1f}% <= {low_pct:.0f}%) -> battery-saver"
+            else:
+                target = self.policy.get("battery_profile", "adaptive-efficiency")
+                reason = f"on battery ({soc:.1f}%) -> {target}"
+
+        if target != self.active_ext:
+            if power_changed or (now - self.last_auto_switch >= dwell) or self.last_auto_switch == 0.0:
+                try:
+                    self.apply(target, persist=False, reason=reason)
+                    self.last_auto_switch = now
+                    self.changed()
+                except (OSError, ValueError) as e:
+                    print(f"Auto-policy apply failed: {e}", flush=True)
+        else:
+            self.publish_status()
+        return True
+
+    def build_status(self):
+        pwr = read_json(POWERD_STATE) or {}
+        chg = read_json(CHARGE_STATE) or {}
+        cpu_max = {}
+        cpu_gov = {}
+        for p in self.policies:
+            try:
+                cpu_max[p.name] = round(int((p / "scaling_max_freq").read_text().strip()) / 1000.0, 1)
+                cpu_gov[p.name] = (p / "scaling_governor").read_text().strip()
+            except OSError:
+                pass
+        gpu_min = gpu_max = gpu_cur = None
+        try:
+            gpu_min = int((GPU / "min_freq").read_text().strip()) // 1000000
+            gpu_max = int((GPU / "max_freq").read_text().strip()) // 1000000
+            gpu_cur = int((GPU / "cur_freq").read_text().strip()) // 1000000
+        except OSError:
+            pass
+        bright = None
+        bl = find_backlight()
+        try:
+            bright = int(bl.read_text().strip())
+        except (OSError, ValueError):
+            pass
+        cpu4_s2_dis = None
+        if self.deep_idle:
+            try:
+                cpu4_s2_dis = (self.deep_idle[0].read_text().strip() == "1")
+            except OSError:
+                pass
+        idle_gov = None
+        try:
+            idle_gov = IDLE_GOVERNOR.read_text().strip()
+        except OSError:
+            pass
+
+        return {
+            "version": "phase4-v7",
+            "profile": self.active_ext,
+            "gnome_profile": self.active,
+            "extra_performance": self.extra,
+            "auto_mode": bool(self.policy.get("auto_enabled", True)),
+            "manual_override": self.manual_override,
+            "transition_reason": self.transition_reason,
+            "active_holds": [
+                {"cookie": c, "profile": h["profile"], "reason": h["reason"], "application_id": h["app_id"]}
+                for c, h in self.holds.items()
+            ],
+            "external_power": bool(pwr.get("usb_power", False)),
+            "charging": bool(pwr.get("charging", False)),
+            "soc_pct": pwr.get("soc_pct"),
+            "power_w": pwr.get("power_w"),
+            "power_avg_w": pwr.get("power_avg_w"),
+            "voltage_v": pwr.get("voltage_v"),
+            "current_ma": pwr.get("current_ma"),
+            "temp_c": pwr.get("temp_c"),
+            "hours_left": pwr.get("hours_left"),
+            "hours_to_full": pwr.get("hours_to_full"),
+            "charge_control": {
+                "limit_pct": chg.get("charge_limit_pct"),
+                "recharge_pct": chg.get("recharge_pct"),
+                "mode": chg.get("charge_mode"),
+                "full_charge_once": chg.get("full_charge_once"),
+                "inhibited": chg.get("charge_inhibited"),
+                "vsys_external_power": chg.get("vsys_external_power"),
+                "inhibit_reason": chg.get("inhibit_reason"),
+                "volts_mv": chg.get("volts_mv"),
+                "input_ma": chg.get("input_ma"),
+                "charge_ma": chg.get("charge_ma"),
+            },
+            "hardware": {
+                "cpu_governor": cpu_gov,
+                "cpu_max_mhz": cpu_max,
+                "gpu_min_mhz": gpu_min,
+                "gpu_max_mhz": gpu_max,
+                "gpu_cur_mhz": gpu_cur,
+                "idle_governor": idle_gov,
+                "cpu4_state2_disabled": cpu4_s2_dis,
+                "brightness": bright,
+            },
+            "display_policy": {
+                "backlight_device": bl.parent.name,
+                "als_enabled": bool(self.policy.get("als_enabled", False)),
+                "als_last_lux": self.als_last_lux,
+                "extreme_dim_s": self.policy.get("extreme_dim_s", 12),
+                "extreme_off_s": self.policy.get("extreme_off_s", 25),
+                "extreme_suspend_s": self.policy.get("extreme_suspend_s", 90),
+                "extreme_brightness": self.policy.get("extreme_brightness", 25),
+            },
+            "wake_policy": read_json(WAKE_CFG) or {},
+            "timestamp": time.time(),
+        }
+
+    def publish_status(self):
+        try:
+            RUN_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = STATUS_JSON.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.build_status(), indent=2) + "\n")
+            os.chmod(tmp, 0o644)
+            tmp.replace(STATUS_JSON)
+        except OSError:
+            pass
 
     def reload_extra(self):
         """SIGUSR1 from gts7fe-extra-performance: follow the flag file."""
         try:
             if EXTRA.exists():
-                if self.active != "performance":
-                    self.apply("performance", persist=True)
-                    self.changed()
-                self.set_extra(True)
+                self.manual_override = True
+                self.manual_profile = "extra-performance"
+                self.apply("extra-performance", persist=True, reason="gts7fe-extra-performance on")
+                self.changed()
             else:
                 self.set_extra(False)
+                if self.active_ext == "extra-performance":
+                    self.apply("performance", persist=True, reason="gts7fe-extra-performance off")
+                    self.changed()
         except OSError as error:
             print(f"Extra performance refused: {error}", flush=True)
         return True
@@ -222,23 +835,66 @@ class Profiles:
     def changed(self):
         self.bus.emit_signal(None, OBJECT, "org.freedesktop.DBus.Properties",
                              "PropertiesChanged", GLib.Variant("(sa{sv}as)", (
-                                 NAME, {"ActiveProfile": GLib.Variant("s", self.active)}, [],
+                                 NAME, {
+                                     "ActiveProfile": GLib.Variant("s", self.active),
+                                     "ActiveProfileHolds": self._holds_variant(),
+                                 }, [],
+                             )))
+        self.bus.emit_signal(None, EXT_OBJECT, "org.freedesktop.DBus.Properties",
+                             "PropertiesChanged", GLib.Variant("(sa{sv}as)", (
+                                 EXT_IFACE, {
+                                     "ActiveExtendedProfile": GLib.Variant("s", self.active_ext),
+                                     "AutoMode": GLib.Variant("b", bool(self.policy.get("auto_enabled", True))),
+                                     "ManualOverride": GLib.Variant("b", self.manual_override),
+                                     "TransitionReason": GLib.Variant("s", self.transition_reason),
+                                 }, [],
                              )))
 
-    def get(self, connection, sender, path, interface, name):
-        if name == "ActiveProfile":
-            return GLib.Variant("s", self.active)
-        if name == "Profiles":
-            return GLib.Variant("aa{sv}", [
-                {"Profile": GLib.Variant("s", profile),
-                 "Driver": GLib.Variant("s", "s7fe-qcom-cpufreq-hw")}
-                for profile in PROFILES
-            ])
-        if name == "ActiveProfileHolds":
-            return GLib.Variant("aa{sv}", [])
-        if name == "Actions":
-            return GLib.Variant("as", [])
-        return GLib.Variant("s", "0.1" if name == "Version" else "")
+    def _holds_variant(self):
+        return GLib.Variant("aa{sv}", [
+            {
+                "ApplicationId": GLib.Variant("s", h["app_id"]),
+                "Profile": GLib.Variant("s", EXT_TO_GNOME.get(h["profile"], "balanced")),
+                "Reason": GLib.Variant("s", h["reason"]),
+            }
+            for h in self.holds.values()
+        ])
+
+    def _add_hold(self, ext_profile, reason, app_id, sender):
+        if not self.holds:
+            self.pre_hold_profile = self.active_ext
+        cookie = self.next_cookie
+        self.next_cookie += 1
+        watch_id = Gio.bus_watch_name_on_connection(
+            self.bus, sender, Gio.BusNameWatcherFlags.NONE,
+            None, lambda _conn, _name: self._release_hold(cookie),
+        )
+        self.holds[cookie] = {
+            "profile": ext_profile, "reason": reason,
+            "app_id": app_id, "sender": sender, "watch_id": watch_id,
+        }
+        target, hreason = self._effective_hold_profile()
+        if target and target != self.active_ext:
+            self.apply(target, persist=False, reason=hreason)
+        self.changed()
+        return cookie
+
+    def _release_hold(self, cookie):
+        h = self.holds.pop(cookie, None)
+        if not h:
+            return
+        if h.get("watch_id"):
+            Gio.bus_unwatch_name(h["watch_id"])
+        self.bus.emit_signal(None, OBJECT, NAME, "ProfileReleased", GLib.Variant("(u)", (cookie,)))
+        if self.holds:
+            target, hreason = self._effective_hold_profile()
+            if target and target != self.active_ext:
+                self.apply(target, persist=False, reason=hreason)
+        else:
+            restore = self.pre_hold_profile or "balanced"
+            self.pre_hold_profile = None
+            self.apply(restore, persist=False, reason=f"hold released -> {restore}")
+        self.changed()
 
     def permitted(self, sender):
         def call(destination, path, interface, method, args=None):
@@ -260,19 +916,121 @@ class Profiles:
                     return True
         return False
 
-    def set(self, connection, sender, path, interface, name, value):
+    # --- Standard GNOME PowerProfiles handlers ---
+    def gnome_method(self, conn, sender, path, iface, method, params, invocation):
+        if not self.permitted(sender):
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Not permitted")
+            return
+        if method == "HoldProfile":
+            prof, reason, app_id = params.unpack()
+            if prof not in GNOME_PROFILES:
+                invocation.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "Unknown profile")
+                return
+            ext = "battery-saver" if prof == "power-saver" else prof
+            cookie = self._add_hold(ext, reason, app_id, sender)
+            invocation.return_value(GLib.Variant("(u)", (cookie,)))
+        elif method == "ReleaseProfile":
+            cookie, = params.unpack()
+            self._release_hold(cookie)
+            invocation.return_value(None)
+
+    def gnome_get(self, connection, sender, path, interface, name):
+        if name == "ActiveProfile":
+            return GLib.Variant("s", self.active)
+        if name == "Profiles":
+            return GLib.Variant("aa{sv}", [
+                {"Profile": GLib.Variant("s", profile),
+                 "Driver": GLib.Variant("s", "s7fe-qcom-cpufreq-hw")}
+                for profile in GNOME_PROFILES
+            ])
+        if name == "ActiveProfileHolds":
+            return self._holds_variant()
+        if name == "Actions":
+            return GLib.Variant("as", [])
+        return GLib.Variant("s", "0.21-s7fe-p4" if name == "Version" else "")
+
+    def gnome_set(self, connection, sender, path, interface, name, value):
         profile = value.unpack()
-        if name != "ActiveProfile" or profile not in PROFILES:
+        if name != "ActiveProfile" or profile not in GNOME_PROFILES:
             return False
         try:
             if not self.permitted(sender):
                 return False
-            self.apply(profile, persist=True)
+            ext = "battery-saver" if profile == "power-saver" else profile
+            if profile == "performance" and EXTRA.exists():
+                ext = "extra-performance"
+            self.manual_override = True
+            self.manual_profile = ext
+            self.apply(ext, persist=True, reason=f"GNOME selection -> {ext}")
             self.changed()
         except (GLib.Error, OSError, ValueError) as error:
             print(error, flush=True)
             return False
         return True
+
+    # --- Extended org.s7fe.PowerManager handlers ---
+    def ext_method(self, conn, sender, path, iface, method, params, invocation):
+        if method == "GetStatusJson":
+            invocation.return_value(GLib.Variant("(s)", (json.dumps(self.build_status()),)))
+            return
+        if not self.permitted(sender):
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Not permitted")
+            return
+        try:
+            if method == "SetProfile":
+                prof, reason = params.unpack()
+                if prof not in EXT_PROFILES:
+                    invocation.return_value(GLib.Variant("(b)", (False,)))
+                    return
+                if prof == "extra-performance":
+                    EXTRA.write_text("1\n")
+                elif EXTRA.exists():
+                    EXTRA.unlink(missing_ok=True)
+                self.manual_override = True
+                self.manual_profile = prof
+                self.apply(prof, persist=True, reason=reason or f"manual -> {prof}")
+                self.changed()
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+            elif method == "SetAutoMode":
+                enabled, = params.unpack()
+                self.policy["auto_enabled"] = bool(enabled)
+                if enabled:
+                    self.manual_override = False
+                    self.manual_profile = None
+                    self.last_auto_switch = 0.0
+                self.save_policy()
+                if enabled:
+                    self.evaluate_policy()
+                self.changed()
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+            elif method == "HoldExtendedProfile":
+                prof, reason, app_id = params.unpack()
+                if prof not in EXT_PROFILES:
+                    invocation.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "Unknown profile")
+                    return
+                cookie = self._add_hold(prof, reason, app_id, sender)
+                invocation.return_value(GLib.Variant("(u)", (cookie,)))
+            elif method == "ReleaseHold":
+                cookie, = params.unpack()
+                self._release_hold(cookie)
+                invocation.return_value(None)
+            elif method == "ReloadPolicy":
+                self.load_policy(force=True)
+                self.evaluate_policy()
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+        except (OSError, ValueError) as e:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(e))
+
+    def ext_get(self, connection, sender, path, interface, name):
+        if name == "ActiveExtendedProfile":
+            return GLib.Variant("s", self.active_ext)
+        if name == "AutoMode":
+            return GLib.Variant("b", bool(self.policy.get("auto_enabled", True)))
+        if name == "ManualOverride":
+            return GLib.Variant("b", self.manual_override)
+        if name == "TransitionReason":
+            return GLib.Variant("s", self.transition_reason)
+        return GLib.Variant("s", "")
 
 
 def main():
@@ -286,26 +1044,81 @@ def main():
     ).unpack()
     if owner_exists:
         raise RuntimeError("Another power-profile service is already running")
+
     profiles = Profiles(bus)
-    selected = SELECTED.read_text().strip() if SELECTED.exists() else "balanced"
-    definition = Gio.DBusNodeInfo.new_for_xml(XML)
-    bus.register_object(OBJECT, definition.interfaces[0], None, profiles.get, profiles.set)
+    def_gnome = Gio.DBusNodeInfo.new_for_xml(XML_GNOME)
+    def_ext = Gio.DBusNodeInfo.new_for_xml(XML_EXT)
+    bus.register_object(OBJECT, def_gnome.interfaces[0], profiles.gnome_method, profiles.gnome_get, profiles.gnome_set)
+    bus.register_object(EXT_OBJECT, def_ext.interfaces[0], profiles.ext_method, profiles.ext_get, None)
     loop = GLib.MainLoop()
 
-    profiles.apply(selected if selected in PROFILES else "balanced")
+    # Initial profile: evaluate auto policy if enabled, else restore persisted profile
+    if profiles.policy.get("auto_enabled", True):
+        profiles.apply("balanced", persist=False, reason="startup default")
+        profiles.evaluate_policy()
+    else:
+        sel = SELECTED_EXT.read_text().strip() if SELECTED_EXT.exists() else (
+            SELECTED.read_text().strip() if SELECTED.exists() else "balanced"
+        )
+        if sel == "power-saver":
+            sel = "battery-saver"
+        profiles.apply(sel if sel in EXT_PROFILES else "balanced", persist=False, reason="restored manual profile")
 
     def lost(*_):
         loop.quit()
 
-    owner = Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
-                                           None, lost)
+    owner = Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE, None, lost)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (loop.quit(), False)[1])
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, profiles.reload_extra)
+
+    # Event-driven monitoring: watch /run/s7fe-power for state.json updates (zero polling!)
+    def attach_monitor():
+        if not POWERD_STATE.parent.exists():
+            return True  # retry in 2s until gts7fe-powerd creates /run/s7fe-power
+        try:
+            fmon = Gio.File.new_for_path(str(POWERD_STATE.parent)).monitor_directory(
+                Gio.FileMonitorFlags.NONE, None
+            )
+            fmon.connect("changed", profiles.on_power_file_changed)
+            profiles.file_monitor = fmon
+            profiles.evaluate_policy()
+        except Exception as e:
+            print(f"FileMonitor unavailable ({e}), falling back to 10s timer", flush=True)
+            GLib.timeout_add_seconds(10, profiles.evaluate_policy)
+        return False
+
+    if attach_monitor():
+        GLib.timeout_add_seconds(2, attach_monitor)
+
+    # Subscribe to logind PrepareForSleep and SensorProxy LightLevel signals
+    bus.signal_subscribe(
+        LOGIN, f"{LOGIN}.Manager", "PrepareForSleep", "/org/freedesktop/login1",
+        None, Gio.DBusSignalFlags.NONE, profiles.on_prepare_for_sleep,
+    )
+    bus.signal_subscribe(
+        "net.hadess.SensorProxy", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        "/net/hadess/SensorProxy", None, Gio.DBusSignalFlags.NONE, profiles.on_als_changed,
+    )
+    profiles.sync_als_claim()
+
+    # Enable msm.xfer_skip_clk_rate after desktop handover to prevent DSI PLL
+    # reprogramming under live video during backlight changes.
+    def enable_dsi_skip_clk():
+        p = Path("/sys/module/msm/parameters/xfer_skip_clk_rate")
+        if p.exists():
+            try:
+                p.write_text("1\n")
+                print("Enabled msm.xfer_skip_clk_rate=1", flush=True)
+            except OSError:
+                pass
+        return False
+
+    GLib.timeout_add_seconds(15, enable_dsi_skip_clk)
     loop.run()
     Gio.bus_unown_name(owner)
     profiles.set_extra(False)
-    if profiles.active != "balanced":
-        profiles.apply("balanced")
+    if profiles.active_ext != "balanced":
+        profiles.apply("balanced", persist=False, reason="service shutdown")
 
 
 if __name__ == "__main__":

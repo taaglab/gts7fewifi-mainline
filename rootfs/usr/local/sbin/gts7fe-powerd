@@ -1,5 +1,4 @@
 #!/usr/bin/python3 -I
-# SPDX-License-Identifier: GPL-2.0-only
 """SM-T733 power meter daemon (mainline).
 
 Reads the SM5714 fuel gauge (I2C 0x71) and charger status (0x49) on QUP0 SE3
@@ -36,7 +35,7 @@ SRAM_SOC, SRAM_VBAT, SRAM_CURRENT, SRAM_TEMP = 0x00, 0x03, 0x05, 0x07
 SRAM_VBAT_AVG, SRAM_CURRENT_AVG = 0x08, 0x09
 CHG_STATUS1, CHG_STATUS2 = 0x0D, 0x0E
 
-SAMPLE_HZ = 4          # bus samples per second
+SAMPLE_HZ = 1          # Phase Four: 1 Hz cuts 98c000.i2c IRQs by ~75% while keeping 1 Hz JSON updates
 DESIGN_MAH = 10090     # POWER_SUPPLY_CHARGE_FULL_DESIGN from the 5.4 driver
 
 I2C_RDWR, I2C_M_RD = 0x0707, 0x0001

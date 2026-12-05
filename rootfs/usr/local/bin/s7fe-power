@@ -1,0 +1,342 @@
+#!/usr/bin/python3 -I
+"""s7fe-power — Unified CLI & Machine-Readable API for Galaxy Tab S7 FE Power Management.
+
+Usage:
+  s7fe-power status [--json]
+  s7fe-power set <extra-performance|performance|balanced|adaptive-efficiency|battery-saver|extreme-battery-saver>
+  s7fe-power auto <on|off>
+  s7fe-power hold <profile> <reason> -- <command...>
+  s7fe-power charge status
+  s7fe-power charge limit <50-100>
+  s7fe-power charge preset <docked|daily|extended|full>
+  s7fe-power charge hysteresis <2-25>
+  s7fe-power charge inhibit <on|off>
+  s7fe-power charge full-once <on|off>
+  s7fe-power display status
+  s7fe-power display brightness <2-255>
+  s7fe-power display als <on|off>
+  s7fe-power display extreme-timeouts <dim_s> <off_s> <suspend_s>
+  s7fe-power sleep-mode <display|regular|deep>
+  s7fe-power sleep <display|regular|deep>
+  s7fe-power wake status
+  s7fe-power wake <touch <off|single|double>|spen|mouse|keyboard|volume|bt <on|off>>
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+BUS_NAME = "org.freedesktop.UPower.PowerProfiles"
+EXT_OBJECT = "/org/s7fe/PowerManager"
+EXT_IFACE = "org.s7fe.PowerManager"
+STATUS_JSON = Path("/run/gts7fe-power-profiles/status.json")
+CHARGE_CFG = Path("/etc/gts7fe-power/charge.json")
+POLICY_CFG = Path("/etc/gts7fe-power/policy.json")
+WAKE_CFG = Path("/etc/gts7fe-power/wake.json")
+POWERKEY_CMD = Path("/run/gts7fe-powerkey.cmd")
+
+
+def find_backlight():
+    base = Path("/sys/class/backlight")
+    for name in ("ae94000.dsi.0", "gts7fe-panel"):
+        p = base / name / "brightness"
+        if p.exists():
+            return p
+    if base.exists():
+        for child in sorted(base.iterdir()):
+            p = child / "brightness"
+            if p.exists():
+                return p
+    return base / "gts7fe-panel/brightness"
+
+PROFILES = (
+    "extra-performance",
+    "performance",
+    "balanced",
+    "adaptive-efficiency",
+    "battery-saver",
+    "extreme-battery-saver",
+)
+
+CHARGE_PRESETS = {
+    "docked": (60, "limit"),
+    "storage": (60, "limit"),
+    "daily": (80, "limit"),
+    "extended": (85, "limit"),
+    "full": (100, "full"),
+}
+
+
+def call_ext(method, sig=None, args=None):
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    variant = GLib.Variant(sig, args) if sig else None
+    res = bus.call_sync(
+        BUS_NAME, EXT_OBJECT, EXT_IFACE, method, variant,
+        None, Gio.DBusCallFlags.NONE, 5000, None,
+    )
+    return res.unpack() if res else None
+
+
+def get_status():
+    try:
+        raw, = call_ext("GetStatusJson")
+        return json.loads(raw)
+    except Exception:
+        return json.loads(STATUS_JSON.read_text())
+
+
+def read_json_or(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return dict(default)
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.chmod(tmp, 0o644)
+    tmp.replace(path)
+
+
+def cmd_status(as_json):
+    st = get_status()
+    if as_json:
+        print(json.dumps(st, indent=2))
+        return 0
+    chg = st.get("charge_control", {})
+    hw = st.get("hardware", {})
+    print(f"Profile:          {st['profile']} (GNOME: {st['gnome_profile']}, extra={st['extra_performance']})")
+    print(f"Policy mode:      {'automatic' if st['auto_mode'] else 'manual'} (manual_override={st['manual_override']})")
+    print(f"Last transition:  {st['transition_reason']}")
+    if st.get("active_holds"):
+        print(f"Active holds:     {len(st['active_holds'])}")
+        for h in st["active_holds"]:
+            print(f"  - [{h['cookie']}] {h['profile']} ({h['application_id']}: {h['reason']})")
+    pwr_src = "External USB-PD" if st["external_power"] else "Battery"
+    if chg.get("vsys_external_power"):
+        pwr_src += " (VSYS external, battery charging inhibited)"
+    print(f"Power source:     {pwr_src}")
+    print(f"Battery:          {st.get('soc_pct')}% | {st.get('power_w')} W (avg {st.get('power_avg_w')} W) | "
+          f"{st.get('voltage_v')} V | {st.get('current_ma')} mA | {st.get('temp_c')} °C")
+    if st.get("hours_left") is not None:
+        print(f"Est. runtime:     {st['hours_left']} h remaining")
+    elif st.get("hours_to_full") is not None:
+        print(f"Est. to full:     {st['hours_to_full']} h")
+    print(f"Charge control:   limit={chg.get('limit_pct')}% (resume <= {chg.get('recharge_pct')}%) | "
+          f"mode={chg.get('mode')} | full_once={chg.get('full_charge_once')} | {chg.get('inhibit_reason')}")
+    print(f"CPU / GPU / Idle: max={hw.get('cpu_max_mhz')} MHz | GPU={hw.get('gpu_cur_mhz')} "
+          f"[{hw.get('gpu_min_mhz')}..{hw.get('gpu_max_mhz')}] MHz | idle={hw.get('idle_governor')} "
+          f"| cpu4_s2_off={hw.get('cpu4_state2_disabled')} | brightness={hw.get('brightness')}/255")
+    return 0
+
+
+def cmd_set(profile):
+    ok, = call_ext("SetProfile", "(ss)", (profile, f"s7fe-power set {profile}"))
+    if not ok:
+        print(f"Failed to set profile {profile}", file=sys.stderr)
+        return 1
+    print(f"Active profile: {profile}")
+    return 0
+
+
+def cmd_auto(state):
+    enabled = (state == "on")
+    ok, = call_ext("SetAutoMode", "(b)", (enabled,))
+    if not ok:
+        print("Failed to change auto mode", file=sys.stderr)
+        return 1
+    print(f"Automatic power policy: {'enabled' if enabled else 'disabled'}")
+    return 0
+
+
+def cmd_hold(profile, reason, command):
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    cookie, = bus.call_sync(
+        BUS_NAME, EXT_OBJECT, EXT_IFACE, "HoldExtendedProfile",
+        GLib.Variant("(sss)", (profile, reason, "s7fe-power-cli")),
+        None, Gio.DBusCallFlags.NONE, 5000, None,
+    ).unpack()
+    try:
+        return subprocess.call(command)
+    finally:
+        try:
+            bus.call_sync(
+                BUS_NAME, EXT_OBJECT, EXT_IFACE, "ReleaseHold",
+                GLib.Variant("(u)", (cookie,)),
+                None, Gio.DBusCallFlags.NONE, 5000, None,
+            )
+        except Exception:
+            pass
+
+
+def cmd_charge(args):
+    cfg = read_json_or(CHARGE_CFG, {"limit_pct": 80, "hysteresis_pct": 5, "mode": "limit", "full_charge_once": False})
+    sub = args[0] if args else "status"
+    if sub == "status":
+        st = get_status().get("charge_control", {})
+        print(json.dumps({"config": cfg, "live": st}, indent=2))
+        return 0
+    if sub == "limit" and len(args) >= 2:
+        val = max(50, min(100, int(args[1])))
+        cfg["limit_pct"] = val
+        cfg["mode"] = "full" if val == 100 else "limit"
+        cfg["full_charge_once"] = False
+    elif sub == "preset" and len(args) >= 2 and args[1] in CHARGE_PRESETS:
+        val, mode = CHARGE_PRESETS[args[1]]
+        cfg["limit_pct"] = val
+        cfg["mode"] = mode
+        cfg["full_charge_once"] = False
+    elif sub == "hysteresis" and len(args) >= 2:
+        cfg["hysteresis_pct"] = max(2, min(25, int(args[1])))
+    elif sub == "inhibit" and len(args) >= 2:
+        cfg["mode"] = "inhibit" if args[1] == "on" else "limit"
+    elif sub == "full-once" and len(args) >= 2:
+        cfg["full_charge_once"] = (args[1] == "on")
+        if cfg["full_charge_once"] and cfg["mode"] == "inhibit":
+            cfg["mode"] = "limit"
+    else:
+        print("Invalid charge command. Use: status | limit <50-100> | preset <docked|daily|extended|full> | hysteresis <2-25> | inhibit <on|off> | full-once <on|off>", file=sys.stderr)
+        return 2
+    write_json(CHARGE_CFG, cfg)
+    subprocess.run(["systemctl", "kill", "-s", "HUP", "gts7fe-chargectl.service"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"Updated charge policy: {json.dumps(cfg)}")
+    return 0
+
+
+def cmd_display(args):
+    sub = args[0] if args else "status"
+    bl = find_backlight()
+    if sub == "status":
+        br = int(bl.read_text().strip()) if bl.exists() else None
+        pol = read_json_or(POLICY_CFG, {})
+        print(json.dumps({
+            "backlight_device": bl.parent.name,
+            "brightness": br,
+            "als_enabled": bool(pol.get("als_enabled", False)),
+            "extreme_dim_s": pol.get("extreme_dim_s", 12),
+            "extreme_off_s": pol.get("extreme_off_s", 25),
+            "extreme_suspend_s": pol.get("extreme_suspend_s", 90),
+            "extreme_brightness": pol.get("extreme_brightness", 25),
+        }, indent=2))
+        return 0
+    if sub == "brightness" and len(args) >= 2:
+        val = max(2, min(255, int(args[1])))
+        bl.write_text(str(val))
+        print(f"Brightness set to {val}/255 ({bl.parent.name})")
+        return 0
+    if sub == "als" and len(args) >= 2 and args[1] in ("on", "off"):
+        pol = read_json_or(POLICY_CFG, {})
+        pol["als_enabled"] = (args[1] == "on")
+        write_json(POLICY_CFG, pol)
+        try:
+            call_ext("ReloadPolicy")
+        except Exception:
+            pass
+        print(f"Ambient light adaptive brightness: {args[1]}")
+        return 0
+    if sub == "extreme-timeouts" and len(args) >= 4:
+        pol = read_json_or(POLICY_CFG, {})
+        pol["extreme_dim_s"] = max(5, int(args[1]))
+        pol["extreme_off_s"] = max(pol["extreme_dim_s"] + 5, int(args[2]))
+        pol["extreme_suspend_s"] = max(pol["extreme_off_s"] + 10, int(args[3]))
+        write_json(POLICY_CFG, pol)
+        try:
+            call_ext("ReloadPolicy")
+        except Exception:
+            pass
+        print(f"Updated extreme timeouts: dim={pol['extreme_dim_s']}s off={pol['extreme_off_s']}s suspend={pol['extreme_suspend_s']}s")
+        return 0
+    print("Invalid display command.", file=sys.stderr)
+    return 2
+
+
+DEFAULT_WAKE = {
+    "sleep_mode": "regular",
+    "sleep_delay_s": 5,
+    "touch_wake": "double",
+    "spen_wake": True,
+    "mouse_wake": True,
+    "keyboard_wake": True,
+    "volume_wake": False,
+    "bt_suspend_wake": True,
+}
+
+
+def cmd_sleep_mode(mode):
+    if mode not in ("display", "regular", "deep"):
+        print("Choose from: display, regular, deep", file=sys.stderr)
+        return 2
+    cfg = read_json_or(WAKE_CFG, DEFAULT_WAKE)
+    cfg["sleep_mode"] = mode
+    write_json(WAKE_CFG, cfg)
+    print(f"Default power-button sleep mode: {mode}")
+    return 0
+
+
+def cmd_sleep_now(mode):
+    if mode not in ("display", "regular", "deep"):
+        print("Choose from: display, regular, deep", file=sys.stderr)
+        return 2
+    POWERKEY_CMD.write_text(mode + "\n")
+    print(f"Requested {mode} sleep")
+    return 0
+
+
+def cmd_wake(args):
+    cfg = read_json_or(WAKE_CFG, DEFAULT_WAKE)
+    sub = args[0] if args else "status"
+    if sub == "status":
+        print(json.dumps(cfg, indent=2))
+        return 0
+    if sub == "touch" and len(args) >= 2 and args[1] in ("off", "single", "double"):
+        cfg["touch_wake"] = args[1]
+    elif sub in ("spen", "mouse", "keyboard", "volume", "bt") and len(args) >= 2 and args[1] in ("on", "off"):
+        key = "bt_suspend_wake" if sub == "bt" else f"{sub}_wake"
+        cfg[key] = (args[1] == "on")
+    else:
+        print("Invalid wake command. Use: status | touch <off|single|double> | spen|mouse|keyboard|volume|bt <on|off>", file=sys.stderr)
+        return 2
+    write_json(WAKE_CFG, cfg)
+    print(f"Updated wake policy: {json.dumps(cfg)}")
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        return cmd_status(False)
+    cmd = sys.argv[1]
+    if cmd == "status":
+        return cmd_status("--json" in sys.argv[2:])
+    if cmd == "set" and len(sys.argv) >= 3:
+        if sys.argv[2] not in PROFILES:
+            print(f"Choose from: {', '.join(PROFILES)}", file=sys.stderr)
+            return 2
+        return cmd_set(sys.argv[2])
+    if cmd == "auto" and len(sys.argv) >= 3 and sys.argv[2] in ("on", "off"):
+        return cmd_auto(sys.argv[2])
+    if cmd == "hold" and len(sys.argv) >= 5 and "--" in sys.argv:
+        sep = sys.argv.index("--")
+        return cmd_hold(sys.argv[2], sys.argv[3], sys.argv[sep + 1:])
+    if cmd == "charge":
+        return cmd_charge(sys.argv[2:])
+    if cmd == "display":
+        return cmd_display(sys.argv[2:])
+    if cmd == "sleep-mode" and len(sys.argv) >= 3:
+        return cmd_sleep_mode(sys.argv[2])
+    if cmd == "sleep" and len(sys.argv) >= 3:
+        return cmd_sleep_now(sys.argv[2])
+    if cmd == "wake":
+        return cmd_wake(sys.argv[2:])
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

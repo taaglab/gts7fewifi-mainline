@@ -1,5 +1,4 @@
 #!/usr/bin/python3 -I
-# SPDX-License-Identifier: GPL-2.0-only
 """Galaxy Tab S7 FE (SM-T733, mainline) power button: screen off, then sleep.
 
 Short press : screen off (black picture, backlight at minimum, touch / S Pen /
@@ -13,10 +12,10 @@ and temperature service cannot run while suspended; when the kernel has no
 suspend support; when something holds a logind "block" sleep inhibitor; or
 while /etc/gts7fe-nosleep exists.
 
-The backlight is dimmed through /sys/class/backlight/gts7fe-panel (bl_power).
-Without that device (older kernel) DCS 0x51 is sent through /dev/mem instead.
-Either way the level never goes to 0: Samsung's driver also drops panel_boost_en
-there, and re-enabling it needs I2C that this kernel's device tree disables.
+The backlight is set with DCS 0x51 through DSI0's command FIFO, because no
+display driver owns the panel (simpledrm). Samsung's driver also drops
+panel_boost_en at level 0 to protect the boost IC; re-enabling it needs I2C
+that this kernel's device tree disables, so we never go to level 0.
 
 --test-alarm N : also arm the RTC for N seconds and treat it as a user wake.
 """
@@ -27,20 +26,22 @@ LEVEL_ON = 125          # Samsung's default; the current level cannot be read
 LEVEL_OFF = 2           # lowest non-zero level (about 4 nit over black)
 LONG_PRESS = 1.2        # seconds
 STATE = Path('/run/gts7fe-powerkey.json')   # present while the screen is off
-USER = '@GTS7FE_USER@'
-UID = @GTS7FE_UID@
+USER, UID = 'tablet', 1000
 PROFILES = ('org.freedesktop.UPower.PowerProfiles',
             '/org/freedesktop/UPower/PowerProfiles',
             'org.freedesktop.UPower.PowerProfiles', 'ActiveProfile')
 
 EVIOCGRAB = 0x40044590
 EVENT = struct.Struct('llHHi')
-EV_KEY, KEY_POWER = 1, 116
+EV_KEY, EV_ABS, KEY_POWER = 1, 3, 116
 BTN_FIRST, BTN_LAST = 0x110, 0x117
+BTN_TOUCH, BTN_TOOL_PEN = 0x14a, 0x140
+ABS_X, ABS_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID = 0, 1, 47, 57
+KEY_VOLUMEDOWN, KEY_VOLUMEUP = 114, 115
 KEY_A = 30
-# Ignored while the screen is off, so they cannot wake or operate GNOME.
-MUTED = ('FT8203 diagnostic touchscreen', 'Wacom W9021 S Pen',
-         'pmic_resin', 'gpio-keys')
+# Devices grabbed while the screen is off; wake policy controls which ones wake Display Sleep.
+MUTED = ('FT8203 diagnostic touchscreen', 'FocalTech FT8203 Touchscreen',
+         'Wacom W9021 S Pen', 'pmic_resin', 'gpio-keys')
 
 SLEEP_DELAY = 5         # seconds of screen-off before suspending
 GRACE = 2.0             # awake time after a background wake
@@ -48,7 +49,43 @@ USER_IRQS = ('pmic_pwrkey', '99c000.serial:wakeup')   # power key, Bluetooth
 BT_UART_WAKE = Path('/sys/class/tty/ttyHS0/power/wakeup')
 BT_STATE = Path('/var/lib/bluetooth')
 POWER_STATE = Path('/run/s7fe-power/state.json')
+PROFILE_STATUS = Path('/run/gts7fe-power-profiles/status.json')
+WAKE_CFG = Path('/etc/gts7fe-power/wake.json')
+CMD_FILE = Path('/run/gts7fe-powerkey.cmd')
 RTC_ALARM = Path('/sys/class/rtc/rtc0/wakealarm')
+
+DEFAULT_WAKE = {
+    'sleep_mode': 'regular',    # 'display' | 'regular' | 'deep'
+    'sleep_delay_s': 5,
+    'touch_wake': 'double',     # 'off' | 'single' | 'double'
+    'spen_wake': True,
+    'mouse_wake': True,
+    'keyboard_wake': True,
+    'volume_wake': False,
+    'bt_suspend_wake': True,
+}
+
+def load_wake_cfg():
+    cfg = dict(DEFAULT_WAKE)
+    try:
+        raw = json.loads(WAKE_CFG.read_text())
+        for k in DEFAULT_WAKE:
+            if k in raw:
+                cfg[k] = raw[k]
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+def find_backlight_dir():
+    base = Path('/sys/class/backlight')
+    for name in ('ae94000.dsi.0', 'gts7fe-panel'):
+        if (base / name / 'brightness').exists():
+            return base / name
+    if base.exists():
+        for child in sorted(base.iterdir()):
+            if (child / 'brightness').exists():
+                return child
+    return base / 'gts7fe-panel'
 
 def log(*a):
     print(*a, flush=True)
@@ -115,14 +152,14 @@ class Panel:
             self.wr(self.CMD_DMA_CTRL, old)
 
 class KernelBacklight:
-    """The panel backlight device (kernel patch 0015). Screen off uses bl_power,
-    so the brightness the user chose is never overwritten."""
-    PATH = Path('/sys/class/backlight/gts7fe-panel')
+    """Native DRM or legacy panel backlight device. Screen off uses bl_power
+    so the user's brightness is preserved and restored exactly on wake."""
 
     def set(self, level):
+        path = find_backlight_dir()
         blank = 4 if level == LEVEL_OFF else 0      # FB_BLANK_POWERDOWN / UNBLANK
         try:
-            (self.PATH / 'bl_power').write_text(str(blank))
+            (path / 'bl_power').write_text(str(blank))
         except OSError as e:
             raise RuntimeError(f'backlight: {e}') from e
 
@@ -158,12 +195,52 @@ def power_dialog():
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def get_profile():
+    try:
+        st = json.loads(PROFILE_STATUS.read_text())
+        if st.get('profile'):
+            return st['profile']
+    except (OSError, ValueError):
+        pass
     out = run('busctl', 'get-property', *PROFILES).split('"')
     return out[1] if len(out) > 1 else None
 
 def set_profile(name):
-    if name:
+    if not name:
+        return
+    if name in ('extreme-battery-saver', 'battery-saver', 'adaptive-efficiency',
+                'balanced', 'performance', 'extra-performance'):
+        run('busctl', 'call', 'org.freedesktop.UPower.PowerProfiles',
+            '/org/s7fe/PowerManager', 'org.s7fe.PowerManager',
+            'SetProfile', 'ss', name, 'gts7fe-powerkey')
+    else:
         run('busctl', 'set-property', *PROFILES, 's', name)
+
+def mutter_idle_seconds():
+    out = run(*desktop_command(
+        'org.gnome.Mutter.IdleMonitor', '/org/gnome/Mutter/IdleMonitor/Core',
+        'org.gnome.Mutter.IdleMonitor.GetIdletime'))
+    m = re.search(r'(\d+)', out)
+    return int(m.group(1)) / 1000.0 if m else 0.0
+
+def idle_inhibited():
+    """True if audio playback is active or a logind idle/sleep block inhibitor is held."""
+    for p in Path('/proc/asound').glob('card*/pcm*/sub*/status'):
+        try:
+            if 'RUNNING' in p.read_text():
+                return True
+        except OSError:
+            pass
+    out = run('busctl', '--json=short', 'call', 'org.freedesktop.login1',
+              '/org/freedesktop/login1', 'org.freedesktop.login1.Manager',
+              'ListInhibitors')
+    try:
+        for what, _who, _why, mode, *_ in json.loads(out)['data'][0]:
+            parts = what.split(':')
+            if mode == 'block' and ('idle' in parts or 'sleep' in parts):
+                return True
+    except (ValueError, KeyError):
+        pass
+    return False
 
 # --- Suspend -----------------------------------------------------------------
 
@@ -203,12 +280,14 @@ def btmgmt(*args):
         log('btmgmt:', e)
         return ''
 
-def allow_bluetooth_wake():
-    """Let bonded Bluetooth HID devices wake us. Neither setting survives a reboot."""
+def configure_bt_wake(enabled):
+    """Enable or disable Bluetooth UART + HID wake depending on sleep mode (regular vs deep)."""
     try:
-        BT_UART_WAKE.write_text('enabled')
+        BT_UART_WAKE.write_text('enabled' if enabled else 'disabled')
     except OSError as e:
         log('uart wake:', e)
+    if not enabled:
+        return
     for info in BT_STATE.glob('*/*/info'):
         try:
             text = info.read_text(errors='ignore')
@@ -251,12 +330,17 @@ def suspend_once():
         return False, wake_irq_name()
     return True, wake_irq_name()
 
-def suspend_until_user_wake(power_fd, test_alarm=0):
+def suspend_until_user_wake(power_fd, test_alarm=0, deep=False):
     """Sleep, going back to sleep after background wakes.
 
+    In 'regular' sleep, Bluetooth HID wake is enabled (if configured);
+    in 'deep' sleep, Bluetooth UART wake is disabled for lowest standby drain.
     Returns 'user' (wake the screen) or 'failed' (stay screen-off, awake).
     """
-    allow_bluetooth_wake()
+    wcfg = load_wake_cfg()
+    bt_wake = (not deep) and bool(wcfg.get('bt_suspend_wake', True))
+    configure_bt_wake(bt_wake)
+    allowed_irqs = USER_IRQS if bt_wake else ('pmic_pwrkey',)
     os.sync()
     VT_LOCKSWITCH, VT_UNLOCKSWITCH = 0x560B, 0x560C
     tty = os.open('/dev/tty0', os.O_RDWR | os.O_NOCTTY)
@@ -272,7 +356,7 @@ def suspend_until_user_wake(power_fd, test_alarm=0):
             if select.select([power_fd], [], [], 0)[0]:
                 return 'user'
             slept, irq = suspend_once()
-            if irq in USER_IRQS and (slept or irq == 'pmic_pwrkey'):
+            if irq in allowed_irqs and (slept or irq == 'pmic_pwrkey'):
                 log(f'woken by {irq}')
                 return 'user'
             if test_alarm and irq == 'pm8xxx_rtc_alarm':
@@ -308,9 +392,14 @@ def event_nodes():
         bits = 0
         for w in words:
             bits = bits << 64 | int(w, 16)
-        # What wakes the screen: a Bluetooth mouse click, or a real keyboard
-        # key (USB / Bluetooth / dock; not virtual input tools).
-        if bus == '0005' and bits >> BTN_FIRST & 1:
+        # Classify wake-capable input devices for Display Sleep
+        if name in ('FT8203 diagnostic touchscreen', 'FocalTech FT8203 Touchscreen'):
+            wake = 'touch'
+        elif name == 'Wacom W9021 S Pen':
+            wake = 'spen'
+        elif name in ('pmic_resin', 'gpio-keys'):
+            wake = 'volume'
+        elif bus in ('0005', '0003') and bits >> BTN_FIRST & 1:
             wake = 'mouse'
         elif bus != '0006' and bits >> KEY_A & 1:
             wake = 'keyboard'
@@ -344,10 +433,16 @@ def read_events(fd):
 
 class Screen:
     def __init__(self):
-        self.panel = KernelBacklight() if KernelBacklight.PATH.exists() else Panel()
+        self.panel = KernelBacklight() if find_backlight_dir().exists() else Panel()
         self.off = False
-        self.muted = {}     # node -> (fd, 'mouse' / 'keyboard' / None)
+        self.muted = {}     # node -> (fd, wake_kind)
         self.pressed = {}   # (fd, button) -> time
+        self.touch_down_t = None
+        self.touch_x = 0
+        self.touch_y = 0
+        self.touch_multi = False
+        self.last_tap = None  # (time, x, y)
+        self.saved_brightness = None
 
     def mute(self):
         """Grab input devices; called again when a new device node appears."""
@@ -369,35 +464,50 @@ class Screen:
 
     def turn_off(self):
         profile = get_profile()
-        STATE.write_text(json.dumps({'profile': profile}))
+        bl = find_backlight_dir() / 'brightness'
+        try:
+            self.saved_brightness = int(bl.read_text().strip())
+        except (OSError, ValueError):
+            self.saved_brightness = None
+        STATE.write_text(json.dumps({'profile': profile, 'brightness': self.saved_brightness}))
         self.off = True
+        self.touch_down_t = None
+        self.last_tap = None
         self.mute()
         try:
             self.panel.set(LEVEL_OFF)
         except RuntimeError as e:
             log(e)
         mutter_power(3)
-        set_profile('power-saver')
+        if profile not in ('battery-saver', 'extreme-battery-saver'):
+            set_profile('battery-saver')
         log('screen off')
 
     def turn_on(self):
         try:
-            profile = json.loads(STATE.read_text()).get('profile')
+            st = json.loads(STATE.read_text())
+            profile = st.get('profile')
+            saved_br = st.get('brightness')
         except (OSError, ValueError):
-            profile = 'balanced'
+            profile, saved_br = 'balanced', self.saved_brightness
         set_profile(profile)
         mutter_power(0)
         try:
             self.panel.set(LEVEL_ON)
         except RuntimeError as e:
             log(e)
+        if saved_br is not None:
+            try:
+                (find_backlight_dir() / 'brightness').write_text(str(max(2, min(255, int(saved_br)))))
+            except (OSError, ValueError):
+                pass
         self.unmute()
         self.off = False
         STATE.unlink(missing_ok=True)
         log('screen on')
 
     def wants_wake(self, node):
-        """True on a mouse click (press and release within 1 s) or a key press."""
+        """Evaluate wake policy for touch (single/double-tap), S-Pen, mouse, keyboard, volume."""
         fd, wake = self.muted[node]
         try:
             events = list(read_events(fd))
@@ -406,11 +516,53 @@ class Screen:
         except OSError:     # device went away
             self.unmute(node)
             return False
-        if wake == 'keyboard':
-            return any(typ == EV_KEY and value == 1 for typ, code, value in events)
-        if wake != 'mouse':
-            return False
+        wcfg = load_wake_cfg()
         now = time.monotonic()
+        if wake == 'touch':
+            mode = wcfg.get('touch_wake', 'double')
+            if mode == 'off':
+                return False
+            for typ, code, value in events:
+                if typ == EV_ABS:
+                    if code == ABS_X:
+                        self.touch_x = value
+                    elif code == ABS_Y:
+                        self.touch_y = value
+                    elif code == ABS_MT_SLOT and value > 0:
+                        self.touch_multi = True
+                elif typ == EV_KEY and code == BTN_TOUCH:
+                    if value == 1:
+                        self.touch_down_t = now
+                        self.touch_multi = False
+                    elif value == 0 and self.touch_down_t is not None:
+                        dur = now - self.touch_down_t
+                        self.touch_down_t = None
+                        if not self.touch_multi and dur <= 0.30:
+                            if mode == 'single':
+                                log('woken by single-tap touch')
+                                return True
+                            if self.last_tap is not None:
+                                lt, lx, ly = self.last_tap
+                                if (now - lt) <= 0.45 and abs(self.touch_x - lx) <= 120 and abs(self.touch_y - ly) <= 120:
+                                    self.last_tap = None
+                                    log('woken by double-tap touch')
+                                    return True
+                            self.last_tap = (now, self.touch_x, self.touch_y)
+            return False
+        if wake == 'spen':
+            if not wcfg.get('spen_wake', True):
+                return False
+            return any(typ == EV_KEY and code in (BTN_TOUCH, BTN_TOOL_PEN) and value == 1 for typ, code, value in events)
+        if wake == 'volume':
+            if not wcfg.get('volume_wake', False):
+                return False
+            return any(typ == EV_KEY and code in (KEY_VOLUMEDOWN, KEY_VOLUMEUP) and value == 1 for typ, code, value in events)
+        if wake == 'keyboard':
+            if not wcfg.get('keyboard_wake', True):
+                return False
+            return any(typ == EV_KEY and value == 1 for typ, code, value in events)
+        if wake != 'mouse' or not wcfg.get('mouse_wake', True):
+            return False
         for typ, code, value in events:
             if typ != EV_KEY or not BTN_FIRST <= code <= BTN_LAST:
                 continue
@@ -444,15 +596,19 @@ def main():
     ignore_until = 0.0          # the waking press must not turn it off again
     test_alarm = int(sys.argv[2]) if sys.argv[1:2] == ['--test-alarm'] else 0
     obstacle_logged = None
+    extreme_dimmed_from = None
+    pending_deep = False
+    next_idle_check = time.monotonic() + 3.0
     log('watching the power button')
     try:
         while True:
             fds = {fd: n for n, (fd, _) in screen.muted.items()}
-            wait = None
+            now = time.monotonic()
+            wait = 3.0
             if down is not None:
-                wait = max(0.0, down + LONG_PRESS - time.monotonic())
+                wait = min(wait, max(0.0, down + LONG_PRESS - now))
             elif screen.off and sleep_at is not None:
-                wait = max(0.0, sleep_at - time.monotonic())
+                wait = min(wait, max(0.0, sleep_at - now))
             ready = select.select([power, hotplug, *fds], [], [], wait)[0]
             for fd in ready:
                 if fd == hotplug:
@@ -470,10 +626,78 @@ def main():
                                 down = time.monotonic()
                         elif value == 0 and down is not None:
                             down = None
+                            wcfg = load_wake_cfg()
+                            smode = wcfg.get('sleep_mode', 'regular')
                             screen.turn_off()
-                            sleep_at = time.monotonic() + SLEEP_DELAY
+                            if smode == 'display':
+                                sleep_at = None
+                                log('display sleep (staying awake)')
+                            else:
+                                sleep_at = time.monotonic() + float(wcfg.get('sleep_delay_s', SLEEP_DELAY))
                 elif fds[fd] in screen.muted and screen.wants_wake(fds[fd]):
                     screen.turn_on()
+            # Check on-demand CLI sleep command (/run/gts7fe-powerkey.cmd)
+            if CMD_FILE.exists():
+                try:
+                    req = CMD_FILE.read_text().strip()
+                    CMD_FILE.unlink(missing_ok=True)
+                except OSError:
+                    req = ''
+                if req in ('display', 'regular', 'deep') and not screen.off:
+                    screen.turn_off()
+                    if req == 'display':
+                        sleep_at = None
+                        log('CLI display sleep')
+                    else:
+                        sleep_at = time.monotonic() + 1.0
+                        pending_deep = (req == 'deep')
+                        log(f'CLI {req} sleep requested')
+            # Extreme Battery Saver automatic inactivity dim / screen-off / suspend
+            if not screen.off and time.monotonic() >= next_idle_check:
+                next_idle_check = time.monotonic() + 3.0
+                try:
+                    st = json.loads(PROFILE_STATUS.read_text())
+                except (OSError, ValueError):
+                    st = {}
+                bl_path = find_backlight_dir() / 'brightness'
+                if st.get('profile') == 'extreme-battery-saver' and not st.get('external_power'):
+                    dp = st.get('display_policy', {})
+                    dim_s = float(dp.get('extreme_dim_s', 12))
+                    off_s = float(dp.get('extreme_off_s', 25))
+                    susp_s = float(dp.get('extreme_suspend_s', 90))
+                    idle_s = mutter_idle_seconds()
+                    if idle_s < dim_s:
+                        if extreme_dimmed_from is not None:
+                            try:
+                                bl_path.write_text(str(extreme_dimmed_from))
+                            except OSError:
+                                pass
+                            extreme_dimmed_from = None
+                    elif not idle_inhibited():
+                        if idle_s >= off_s:
+                            if extreme_dimmed_from is not None:
+                                try:
+                                    bl_path.write_text(str(extreme_dimmed_from))
+                                except OSError:
+                                    pass
+                                extreme_dimmed_from = None
+                            log(f'extreme-battery-saver idle {idle_s:.0f}s >= {off_s:.0f}s: screen off')
+                            screen.turn_off()
+                            sleep_at = time.monotonic() + max(5.0, susp_s - off_s)
+                        elif extreme_dimmed_from is None:
+                            try:
+                                cur_br = int(bl_path.read_text().strip())
+                                extreme_dimmed_from = cur_br
+                                bl_path.write_text(str(max(2, cur_br // 3)))
+                                log(f'extreme-battery-saver idle {idle_s:.0f}s: dimmed {cur_br} -> {max(2, cur_br // 3)}')
+                            except (OSError, ValueError):
+                                pass
+                elif extreme_dimmed_from is not None:
+                    try:
+                        bl_path.write_text(str(extreme_dimmed_from))
+                    except OSError:
+                        pass
+                    extreme_dimmed_from = None
             if down is not None and time.monotonic() - down >= LONG_PRESS:
                 down = None
                 power_dialog()
@@ -486,9 +710,12 @@ def main():
                     sleep_at = time.monotonic() + 30
                     continue
                 obstacle_logged = None
-                log('suspending')
+                wcfg = load_wake_cfg()
+                use_deep = pending_deep or (wcfg.get('sleep_mode') == 'deep')
+                pending_deep = False
+                log(f"suspending ({'deep' if use_deep else 'regular'})")
                 sleep_at = None
-                if suspend_until_user_wake(power, test_alarm) == 'user':
+                if suspend_until_user_wake(power, test_alarm, deep=use_deep) == 'user':
                     screen.turn_on()
                     ignore_until = time.monotonic() + 1.5
                     while select.select([power], [], [], 0.3)[0]:

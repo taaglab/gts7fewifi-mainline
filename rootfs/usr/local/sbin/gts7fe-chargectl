@@ -1,5 +1,4 @@
 #!/usr/bin/python3 -I
-# SPDX-License-Identifier: GPL-2.0-only
 """SM-T733 charging service (mainline, BOOT protected29 or later; USB host protected33).
 
 USB-PD sink on the SM5714 (requests 9 V, else 5 V) plus SM5714 charger limits
@@ -35,7 +34,7 @@ TX_HEADER, TX_PAYLOAD, TX_REQ = 0x60, 0x62, 0x7E
 VBUSCNTL, CHGCNTL2, CHGCNTL4 = 0x15, 0x18, 0x1A
 
 RX_DONE, HRST_RCVD = 0x01, 0x20          # INT4
-ACCEPT, REJECT, PING, PS_RDY, GET_SINK_CAP, WAIT, SOFT_RESET = 3, 4, 5, 6, 8, 12, 13
+ACCEPT, REJECT, PING, PS_RDY, GET_SINK_CAP, DR_SWAP, WAIT, SOFT_RESET = 3, 4, 5, 6, 8, 9, 12, 13
 SOURCE_CAP, REQUEST, SINK_CAP = 1, 2, 4
 
 # Samsung stock limits (live-merged.dtb)
@@ -63,14 +62,22 @@ MUIC_CNTL, MANUAL_SW = 0x05, 0x06
 BC12_OFF, SW_MANUAL, SW_USB = 0x02, 0x80, 0x09
 ROLE = "/sys/class/usb_role/a600000.usb-role-switch/role"
 POWER_STATE = "/run/s7fe-power/state.json"
+CHARGE_CONFIG = "/etc/gts7fe-power/charge.json"
 
 PD_WAIT_S = 3.0      # after attach, how long to wait for a PD offer before using Rp
 RAISE_S = 0.5        # after PS_RDY / Rp decision, before raising limits
+DEFAULT_CHARGE_CFG = {
+    "limit_pct": 80,
+    "hysteresis_pct": 5,
+    "mode": "limit",          # "limit" | "inhibit" | "full"
+    "full_charge_once": False,
+}
 
 
-def header(msg_type, count, msg_id):
-    """Sink, UFP, PD revision 2.0 message header."""
-    return (msg_type & 0x1F) | (1 << 6) | ((msg_id & 7) << 9) | ((count & 7) << 12)
+def header(msg_type, count, msg_id, dfp=False):
+    """Sink, PD revision 2.0 message header; UFP unless a data-role swap made us DFP."""
+    return ((msg_type & 0x1F) | (dfp << 5) | (1 << 6) | ((msg_id & 7) << 9)
+            | ((count & 7) << 12))
 
 
 def parse_header(h):
@@ -94,7 +101,10 @@ def request_object(pos, ma):
 
 
 def sink_capabilities():
-    return [(100 << 10) | (MAX_INPUT_MA // 10), (180 << 10) | (MAX_INPUT_MA // 10)]
+    # First object: USB communications capable (bit 26) and dual-role data (bit 25),
+    # because we accept a data-role swap while charging (a hub asks for it).
+    return [(100 << 10) | (MAX_INPUT_MA // 10) | (1 << 26) | (1 << 25),
+            (180 << 10) | (MAX_INPUT_MA // 10)]
 
 
 class Sink:
@@ -107,9 +117,10 @@ class Sink:
     def reset(self):
         self.msg_id, self.last_rx_id = 0, None
         self.state, self.offer, self.pending = "wait_caps", None, None
+        self.data_role = 0               # 0 = UFP (device), 1 = DFP (host); resets with the contract
 
     def send(self, msg_type, objects=()):
-        self.io.send(header(msg_type, len(objects), self.msg_id), list(objects))
+        self.io.send(header(msg_type, len(objects), self.msg_id, self.data_role), list(objects))
         self.msg_id = (self.msg_id + 1) & 7
 
     def handle(self, hdr, objects):
@@ -145,6 +156,10 @@ class Sink:
             if mtype == GET_SINK_CAP:
                 self.send(SINK_CAP, sink_capabilities())
                 return "sent Sink_Capabilities"
+            if mtype == DR_SWAP and self.state == "contract":
+                self.send(ACCEPT)        # sent with the old role; the new one starts after it
+                self.data_role ^= 1
+                return f"DR_Swap: accepted, now {'DFP (host)' if self.data_role else 'UFP (device)'}"
             if mtype == PING:
                 return "Ping"
             self.send(REJECT)
@@ -195,15 +210,142 @@ def set_role(role):
         f.write(role)
 
 
-def battery_soc():
+def battery_info():
+    """Return (soc_pct, full, usb_power, current_ma) from gts7fe-powerd, or Nones."""
     try:
         with open(POWER_STATE) as f:
             s = json.load(f)
-        if s.get("ok") and abs(time.time() - s["time"]) < 10:
-            return s["soc_pct"]
+        if s.get("ok") and abs(time.time() - s["time"]) < 15:
+            return s.get("soc_pct"), bool(s.get("full")), bool(s.get("usb_power")), s.get("current_ma")
     except (OSError, ValueError, KeyError):
         pass
-    return None
+    return None, False, False, None
+
+
+def battery_soc():
+    return battery_info()[0]
+
+
+class ChargePolicy:
+    """Configurable battery charge preservation with hysteresis and full-once override.
+
+    Uses SM5714 CHG_CNTL1 bit 3 (ENQ4FET): when cleared while VBUS is present,
+    the SM5714 buck converter continues supplying VSYS from external power while
+    blocking charging current into the battery (external-power operation with
+    charge inhibited).
+    """
+
+    def __init__(self, path=CHARGE_CONFIG):
+        self.path = path
+        self.mtime = None
+        self.cfg = dict(DEFAULT_CHARGE_CFG)
+        self.inhibited = False
+        self.reason = "charging allowed"
+        self.reload(force=True)
+
+    def _save_cfg(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.cfg, f, indent=2)
+                f.write("\n")
+            os.replace(tmp, self.path)
+            self.mtime = os.path.getmtime(self.path)
+        except OSError as e:
+            print(f"charge-policy: save failed: {e}", flush=True)
+
+    def reload(self, force=False):
+        try:
+            mt = os.path.getmtime(self.path)
+            if not force and mt == self.mtime:
+                return
+            with open(self.path) as f:
+                raw = json.load(f)
+            limit = int(raw.get("limit_pct", 80))
+            limit = max(50, min(100, limit))
+            hyst = int(raw.get("hysteresis_pct", 5))
+            hyst = max(2, min(25, hyst))
+            mode = raw.get("mode", "limit")
+            if mode not in ("limit", "inhibit", "full"):
+                mode = "limit"
+            full_once = bool(raw.get("full_charge_once", False))
+            self.cfg = {
+                "limit_pct": limit,
+                "hysteresis_pct": hyst,
+                "mode": mode,
+                "full_charge_once": full_once,
+            }
+            self.mtime = mt
+        except FileNotFoundError:
+            if force:
+                self.cfg = dict(DEFAULT_CHARGE_CFG)
+                self._save_cfg()
+        except (OSError, ValueError, TypeError) as e:
+            print(f"charge-policy: bad config ({e}), keeping previous", flush=True)
+
+    def evaluate(self, soc, full_flag, attached):
+        """Return (allow_charge: bool, reason: str)."""
+        self.reload()
+        mode = self.cfg["mode"]
+        limit = self.cfg["limit_pct"]
+        hyst = self.cfg["hysteresis_pct"]
+        recharge = max(40, limit - hyst)
+        full_once = self.cfg["full_charge_once"]
+
+        if mode == "inhibit":
+            self.inhibited = True
+            self.reason = "manual charge inhibit (external power)" if attached else "manual charge inhibit (unplugged)"
+            return False, self.reason
+
+        if not attached:
+            self.reason = f"external power disconnected (limit {limit}%)"
+            return True, self.reason
+
+        if mode == "full" or (limit >= 100 and not full_once):
+            self.inhibited = False
+            self.reason = "unrestricted 100% mode"
+            return True, self.reason
+
+        if full_once:
+            if full_flag or (soc is not None and soc >= 99.5):
+                # Completed full charge once -> return to preservation limit.
+                self.cfg["full_charge_once"] = False
+                self._save_cfg()
+                self.inhibited = True
+                self.reason = f"full-once complete; restored {limit}% limit"
+                print(f"charge-policy: {self.reason}", flush=True)
+                return False, self.reason
+            self.inhibited = False
+            self.reason = "temporary full-charge override active"
+            return True, self.reason
+
+        if soc is None:
+            # Fail-safe: keep previous decision while telemetry catches up
+            return (not self.inhibited), "waiting for fuel-gauge telemetry"
+
+        if soc < 20.0:
+            self.inhibited = False
+            self.reason = f"low battery safety ({soc:.1f}% < 20%)"
+            return True, self.reason
+
+        if self.inhibited:
+            if soc <= recharge:
+                self.inhibited = False
+                self.reason = f"below recharge threshold ({soc:.1f}% <= {recharge}%)"
+                return True, self.reason
+            if soc >= limit:
+                self.reason = f"charge limit reached ({soc:.1f}% >= {limit}%, resume <= {recharge}%)"
+            else:
+                self.reason = f"charging inhibited by hysteresis ({soc:.1f}%, resume <= {recharge}%)"
+            return False, self.reason
+        else:
+            if soc >= limit:
+                self.inhibited = True
+                self.reason = f"charge limit reached ({soc:.1f}% >= {limit}%, resume <= {recharge}%)"
+                return False, self.reason
+            self.reason = f"charging toward {limit}% ({soc:.1f}%)"
+            return True, self.reason
 
 
 def boost_off(cr, cw):
@@ -225,6 +367,32 @@ def data_switch(mr, mw, host):
     elif sw & SW_MANUAL:                 # untouched in automatic mode
         mw(MANUAL_SW, sw & 0x40)
         mw(MUIC_CNTL, cntl & ~BC12_OFF & 0xFF)
+
+
+class HostData:
+    """USB host role while a charger-hub is the power source (no boost from us).
+
+    The PD chip's data role is PD_CNTL2 bit 0; the USB role switch and the
+    D+/D- routing follow it, as Samsung's driver does after a DR_Swap.
+    """
+
+    def __init__(self, pr, pw, mr, mw, role):
+        self.pr, self.pw, self.mr, self.mw, self.role = pr, pw, mr, mw, role
+        self.host = False
+
+    def want(self, host):
+        if host == self.host:
+            return False
+        if host:
+            self.pw(PD_CNTL2, self.pr(PD_CNTL2) | 0x01)
+            data_switch(self.mr, self.mw, True)
+            self.role("host")
+        else:
+            self.role("device")
+            data_switch(self.mr, self.mw, False)
+            self.pw(PD_CNTL2, self.pr(PD_CNTL2) & ~0x01 & 0xFF)
+        self.host = host
+        return True
 
 
 class Otg:
@@ -392,9 +560,18 @@ def enable_charging(chg):
     return True
 
 
-def apply(chg, input_ma, charge_ma, float_mv):
+def disable_charging(chg):
+    """Clear ENQ4FET (bit 3 of CHG_CNTL1): inhibit battery charging while keeping VBUS->VSYS."""
+    value = read(chg, CHG, CHG_CNTL1)[0]
+    if not (value & CHARGE_ENABLE):
+        return False
+    write(chg, CHG, CHG_CNTL1, value & ~CHARGE_ENABLE & 0xFF)
+    return True
+
+
+def apply(chg, input_ma, charge_ma, float_mv, allow_charge=True):
     """Write only what differs (the hardware may change limits on re-plug)."""
-    changed = enable_charging(chg)
+    changed = enable_charging(chg) if allow_charge else disable_charging(chg)
     for reg, mask, value in ((CHGCNTL4, 0x3F, float_code(float_mv)),
                              (VBUSCNTL, 0x7F, vbus_code(input_ma)),
                              (CHGCNTL2, 0xFF, chg_code(charge_ma))):
@@ -468,11 +645,15 @@ def main():
     battery_c = runpy.run_path("/usr/local/sbin/gts7fe-thermistor",
                                run_name="lib")["read_battery_c"]
     sink, thermal = Sink(port), Thermal()
+    policy = ChargePolicy()
 
     def stop(*_):
         raise SystemExit(0)
+    def reload_cfg(*_):
+        policy.reload(force=True)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGHUP, reload_cfg)
     os.makedirs("/run/s7fe-charge", exist_ok=True)
     # No realtime priority: a SCHED_FIFO poller pins the CPU frequency governor
     # to maximum on every wake-up.
@@ -481,10 +662,19 @@ def main():
     attached, attach_at, ready_at, next_slow = False, 0.0, 0.0, 0.0
     want, last, hard_resets, temp = LOW_MA, None, 0, None
     apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
-    otg = None
+    otg = hostdata = None
     if host_capable:
         otg = Otg(lambda r: port.r(r)[0], port.w, cr, cw, mr, mw, set_role)
         otg.start_port(port.r(CC_STATUS)[0])
+        hostdata = HostData(lambda r: port.r(r)[0], port.w, mr, mw, set_role)
+        port.w(PD_CNTL2, port.r(PD_CNTL2)[0] & ~0x01 & 0xFF)   # never inherit a host role
+
+    def settle_data_role():
+        """Make the hardware match sink.data_role, unless we are the 5 V source."""
+        if hostdata and not (otg and otg.on):
+            if hostdata.want(bool(attached and sink.data_role)):
+                print("USB role: " + ("host (hub keeps supplying power)" if hostdata.host
+                                      else "device"), flush=True)
     port.enable()
     if port.r(CC_STATUS)[0] & 0x07 == 1:
         # Something is already plugged in with an unknown contract: reset the
@@ -498,7 +688,7 @@ def main():
                 ints = bytes(5)              # PD is off while we power the port
             if ints[3] & HRST_RCVD:
                 hard_resets += 1
-                apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+                apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=not policy.inhibited)
                 want, attach_at = LOW_MA, now
                 sink.reset()
                 port.w(PD_CNTL4, 0x01)
@@ -506,28 +696,34 @@ def main():
             if ints[3] & RX_DONE:
                 hdr, objs = port.receive()
                 if (hdr & 0x1F) == SOURCE_CAP and (hdr >> 12) & 7:
-                    apply(chg, LOW_MA, LOW_MA, FLOAT_MV)    # before any voltage change
+                    apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=not policy.inhibited)    # before any voltage change
                     want = LOW_MA
                 result = sink.handle(hdr, objs)
                 ready_at = time.monotonic()
                 print(f"rx 0x{hdr:04x} {result}", flush=True)
+                if sink.data_role != (hostdata.host if hostdata else 0):
+                    time.sleep(0.03)     # let our Accept go out before the role changes
+                    settle_data_role()
                 next_slow = 0 if sink.state == "contract" else now + 0.2
                 continue
             if now >= next_slow:
-                next_slow = now + 0.25
+                slow_period = 0.25 if (attached and now - attach_at < 5.0) else 1.0
+                next_slow = now + slow_period
                 cc = port.r(CC_STATUS)[0]
-                if otg and otg.step(cc, battery_soc(), battery_c()):
+                soc, full_flag, usb_pwr, cur_ma = battery_info()
+                if otg and otg.step(cc, soc, battery_c()):
                     sink.reset()
                     port.enable()
                 present = cc & 0x07 == 1
                 if present != attached:
                     attached, attach_at, ready_at = present, now, now
                     if not present:
-                        apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+                        apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=True)
                         sink.reset()
                         hard_resets, want = 0, LOW_MA
                         port.enable()
                     print(f"{'attached' if present else 'detached'} CC_STATUS=0x{cc:02x}", flush=True)
+                settle_data_role()
                 pending = sink.state in ("wait_accept", "wait_ps_rdy")
                 target = input_limit(cc, sink.offer, pending, now - attach_at) if attached else LOW_MA
                 if pending:
@@ -538,25 +734,58 @@ def main():
                     want = target
                 temp = battery_c()
                 limits = thermal.limits(temp, want)
-                changed = apply(chg, *limits)
+                allow_charge, pol_reason = policy.evaluate(soc, full_flag, attached)
+                if not attached:
+                    allow_charge = True  # re-arm ENQ4FET when unplugged (harmless without VBUS)
+                changed = apply(chg, *limits, allow_charge=allow_charge)
+                enq4fet = bool(cr(CHG_CNTL1) & CHARGE_ENABLE)
                 volts = sink.offer[0] if sink.offer else 5000
-                state = (limits, volts, attached)
+                state = (limits, volts, attached, allow_charge, enq4fet)
                 if state != last:
                     print(f"{volts / 1000:g} V  input {limits[0]} mA  charge {limits[1]} mA  "
-                          f"float {limits[2]} mV  battery {temp if temp is None else round(temp, 1)} C"
-                          f"  wrote={changed}", flush=True)
+                          f"float {limits[2]} mV  enq4fet={int(enq4fet)} ({pol_reason})  "
+                          f"battery {temp if temp is None else round(temp, 1)} C  wrote={changed}",
+                          flush=True)
                     last = state
+                vsys_ext = bool(attached and not enq4fet)
                 with open("/run/s7fe-charge/state.tmp", "w") as f:
-                    json.dump({"attached": attached, "volts_mv": volts, "input_ma": limits[0],
-                               "charge_ma": limits[1], "float_mv": limits[2], "cc_status": cc,
-                               "pd_state": sink.state, "temp_c": temp, "time": time.time(),
-                               "otg_boost": bool(otg and otg.on)}, f)
+                    json.dump({
+                        "attached": attached,
+                        "volts_mv": volts,
+                        "input_ma": limits[0],
+                        "charge_ma": limits[1],
+                        "float_mv": limits[2],
+                        "cc_status": cc,
+                        "pd_state": sink.state,
+                        "temp_c": temp,
+                        "time": time.time(),
+                        "otg_boost": bool(otg and otg.on),
+                        "enq4fet": enq4fet,
+                        "charge_inhibited": not enq4fet and attached,
+                        "vsys_external_power": vsys_ext,
+                        "inhibit_reason": pol_reason,
+                        "charge_limit_pct": policy.cfg["limit_pct"],
+                        "recharge_pct": max(40, policy.cfg["limit_pct"] - policy.cfg["hysteresis_pct"]),
+                        "hysteresis_pct": policy.cfg["hysteresis_pct"],
+                        "charge_mode": policy.cfg["mode"],
+                        "full_charge_once": policy.cfg["full_charge_once"],
+                    }, f)
                 os.replace("/run/s7fe-charge/state.tmp", "/run/s7fe-charge/state.json")
-            # PD replies are due within ~25 ms: poll fast only while negotiating.
+            # PD replies are due within ~25 ms: poll fast during negotiation,
+            # moderately when attached in contract, and slowly (4 Hz) on battery.
             waiting = sink.state in ("wait_accept", "wait_ps_rdy")
             fresh = attached and sink.state == "wait_caps" and now - attach_at < PD_WAIT_S
-            time.sleep(0.003 if waiting else 0.008 if fresh else 0.012)
+            if waiting:
+                time.sleep(0.003)
+            elif fresh:
+                time.sleep(0.008)
+            elif attached:
+                time.sleep(0.020)
+            else:
+                time.sleep(0.250)
     finally:
+        if hostdata and hostdata.host:
+            hostdata.want(False)
         if otg and otg.on:
             otg.stop()
         apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
