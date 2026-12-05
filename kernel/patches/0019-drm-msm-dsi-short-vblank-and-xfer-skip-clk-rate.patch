@@ -1,0 +1,63 @@
+From 791227f55ffe44bb6bd99fa0db45a4636396f927 Mon Sep 17 00:00:00 2001
+From: TAAGLAB <taaglab@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:27:29 -0700
+Subject: [PATCH] drm/msm/dsi: skip 2-4 ms delay on short-vblank panels and add
+ xfer_skip_clk_rate
+
+Skip the post-video-done 2-4 ms sleep when vertical blanking is shorter
+than 4 ms (FT8203 TS124QDM has 37 lines / ~0.24 ms), and add module
+parameter msm.xfer_skip_clk_rate to avoid reprogramming the DSI PLL
+under a live video stream on every DCS brightness write.
+
+Based on VickytheWicked/omarchy-tab-s7fe patches 0010 and 0011.
+---
+ drivers/gpu/drm/msm/dsi/dsi_host.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index d92659d80..1abab53d0 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1233,9 +1233,16 @@ static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
+ 		return;
+ 
+ 	if (msm_host->power_on && msm_host->enabled) {
++		const struct drm_display_mode *mode = msm_host->mode;
++		u64 vblank_us = 0;
++
+ 		dsi_wait4video_done(msm_host);
+-		/* delay 4 ms to skip BLLP */
+-		usleep_range(2000, 4000);
++		if (mode && mode->clock)
++			vblank_us = div_u64((u64)(mode->vtotal - mode->vdisplay) *
++					    mode->htotal * 1000, mode->clock);
++		if (vblank_us > 4000)
++			/* delay 4 ms to skip BLLP */
++			usleep_range(2000, 4000);
+ 	}
+ }
+ 
+@@ -2164,6 +2171,10 @@ void msm_dsi_host_unregister(struct mipi_dsi_host *host)
+ 	}
+ }
+ 
++static bool xfer_skip_clk_rate;
++module_param(xfer_skip_clk_rate, bool, 0644);
++MODULE_PARM_DESC(xfer_skip_clk_rate, "do not re-set link clock rates before each command while the link is up");
++
+ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ 				const struct mipi_dsi_msg *msg)
+ {
+@@ -2181,7 +2192,8 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ 	 * mdp clock need to be enabled to receive dsi interrupt
+ 	 */
+ 	pm_runtime_get_sync(&msm_host->pdev->dev);
+-	cfg_hnd->ops->link_clk_set_rate(msm_host);
++	if (!(xfer_skip_clk_rate && msm_host->power_on))
++		cfg_hnd->ops->link_clk_set_rate(msm_host);
+ 	cfg_hnd->ops->link_clk_enable(msm_host);
+ 
+ 	/* TODO: vote for bus bandwidth */
+-- 
+2.47.3
+

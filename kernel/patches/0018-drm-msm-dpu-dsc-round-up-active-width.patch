@@ -1,0 +1,32 @@
+From a9f880babc2fe6d7311e23a655a931834f8d5a32 Mon Sep 17 00:00:00 2001
+From: TAAGLAB <taaglab@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:27:29 -0700
+Subject: [PATCH] drm/msm/dpu: round up DSC active interface width
+
+Matches dsi_host.c DIV_ROUND_UP so compressed lines whose byte count is
+not a multiple of three do not stall vblank generation on DSC panels
+such as the FT8203 TS124QDM.
+
+Based on vishalbala-nps/linux panel branch.
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index ba810f26e..2ac517db5 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -134,8 +134,8 @@ static void drm_mode_to_intf_timing_params(
+ 		 * TODO: replace drm_dsc_get_bpp_int with logic to handle
+ 		 * fractional part if there is fraction
+ 		 */
+-		timing->width = timing->width * drm_dsc_get_bpp_int(dsc) /
+-				(dsc->bits_per_component * 3);
++		timing->width = DIV_ROUND_UP(timing->width * drm_dsc_get_bpp_int(dsc),
++					     dsc->bits_per_component * 3);
+ 		timing->xres = timing->width;
+ 		timing->dce_bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
+ 	}
+-- 
+2.47.3
+
