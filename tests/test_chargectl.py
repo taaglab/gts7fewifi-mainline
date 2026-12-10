@@ -213,5 +213,115 @@ class Tests(unittest.TestCase):
         self.assertEqual(c.float_code(4150), 16)
 
 
+class MuicTests(unittest.TestCase):
+    def test_muic_input_limit_and_name(self):
+        self.assertEqual(c.muic_input_limit(c.DEV_TYPE1_DCP), 1800)
+        self.assertEqual(c.muic_input_limit(c.DEV_TYPE1_U200), 1800)
+        self.assertEqual(c.muic_input_limit(c.DEV_TYPE1_CDP), 1500)
+        self.assertEqual(c.muic_input_limit(c.DEV_TYPE1_SDP), 500)
+        self.assertEqual(c.muic_input_limit(c.DEV_TYPE1_DCD_OUT_SDP), 500)
+        self.assertEqual(c.muic_input_limit(c.DEV_TYPE1_LO_TA | c.DEV_TYPE1_DCP), 500)
+        self.assertEqual(c.muic_input_limit(0x00), 0)
+        self.assertEqual(c.muic_charger_name(c.DEV_TYPE1_DCP), "dcp")
+        self.assertEqual(c.muic_charger_name(c.DEV_TYPE1_DCP, "afc_9v"), "afc_9v")
+        self.assertEqual(c.muic_charger_name(c.DEV_TYPE1_CDP), "cdp")
+        self.assertEqual(c.muic_charger_name(c.DEV_TYPE1_SDP), "sdp")
+        self.assertEqual(c.muic_charger_name(0x00), "none")
+
+    def test_input_limit_with_muic(self):
+        # Waiting for PD still stays at 500 mA
+        self.assertEqual(c.input_limit(0x21, None, False, 1, 1800), 500)
+        # After PD_WAIT_S on A-to-C (CC=0x21 default Rp), DCP gets 1800 mA
+        self.assertEqual(c.input_limit(0x21, None, False, 5, 1800), 1800)
+        # Computer port (SDP) stays 500 mA
+        self.assertEqual(c.input_limit(0x21, None, False, 5, 500), 500)
+        # Rp 3A (C-to-C) wins over MUIC DCP 1800 mA
+        self.assertEqual(c.input_limit(0x11, None, False, 5, 1800), 3000)
+        # PD offer wins over everything
+        self.assertEqual(c.input_limit(0x21, (9000, 1650), False, 5, 1800), 1650)
+
+    def test_choose_afc_rx_never_above_9v(self):
+        # 5V 2A (0x08), 9V 1.65A (0x46), 12V 2.1A (0x79) -> must pick 9V 0x46
+        self.assertEqual(c.choose_afc_rx([0x08, 0x46, 0x79, 0x00]), 0x46)
+        # Only 12V offered -> None
+        self.assertIsNone(c.choose_afc_rx([0x79, 0x00]))
+        # Picks higher current at 9V
+        self.assertEqual(c.choose_afc_rx([0x45, 0x46, 0x00]), 0x46)
+
+    def _make_muic(self, vbus_seq=(90,), int2_seq=(), dev1=0x04, dev2=0x40):
+        regs = {
+            c.MUIC_INTMASK2: 0x00,
+            c.MUIC_DEV_TYPE1: dev1,
+            c.MUIC_DEV_TYPE2: dev2,
+            c.MUIC_AFCCNTL: 0x00,
+            c.MUIC_AFCTXD: 0x00,
+            c.MUIC_AFCSTATUS: 0x00,
+            c.MUIC_VBUS_VOLTAGE: 50,
+            c.MUIC_REG_VBUS: 0x47,
+        }
+        int2_iter = iter(int2_seq)
+        vbus_iter = iter(vbus_seq)
+        writes = []
+
+        def mr(reg):
+            if reg == c.MUIC_INT2:
+                if regs[c.MUIC_AFCCNTL] & c.AFCCTRL_VBUS_READ:
+                    return c.INT2_VBUS_UPDATE
+                return next(int2_iter, 0)
+            if reg == c.MUIC_VBUS_VOLTAGE:
+                return next(vbus_iter, vbus_seq[-1])
+            return regs.get(reg, 0)
+
+        def mw(reg, val):
+            writes.append((reg, val))
+            regs[reg] = val
+
+        return regs, writes, c.MuicHv(mr, mw, sleep=lambda _: None)
+
+    def test_afc_9v_accepted(self):
+        regs, _, hv = self._make_muic(vbus_seq=(90,), int2_seq=(0, c.INT2_AFC_ACCEPTED))
+        res = hv.negotiate(c.DEV_TYPE1_DCP, c.DEV_TYPE2_HVDCP)
+        self.assertEqual(res, (9000, 1650, "afc_9v", 9000))
+        self.assertEqual(hv.offer, (9000, 1650))
+        self.assertEqual(regs[c.MUIC_AFCTXD], c.AFC_TXBYTE_9V_1_65A)
+        self.assertEqual(regs[c.MUIC_AFCCNTL] & c.AFCCTRL_ENAFC, 0)
+
+    def test_afc_multibyte_caps_at_9v(self):
+        regs, _, hv = self._make_muic(vbus_seq=(90,), int2_seq=(0, c.INT2_MULTI_BYTE, c.INT2_AFC_ACCEPTED))
+        regs[c.MUIC_AFC_RXD1] = 0x79        # 12 V (must be ignored)
+        regs[c.MUIC_AFC_RXD1 + 1] = 0x46    # 9 V 1.65 A
+        regs[c.MUIC_AFC_RXD1 + 2] = 0x00
+        res = hv.negotiate(c.DEV_TYPE1_DCP, c.DEV_TYPE2_HVDCP)
+        self.assertEqual(res, (9000, 1650, "afc_9v", 9000))
+        self.assertEqual(regs[c.MUIC_AFCTXD], 0x46)
+
+    def test_qc20_fallback_after_afc_errors(self):
+        regs, _, hv = self._make_muic(
+            vbus_seq=(90,),
+            int2_seq=(0, c.INT2_AFC_ERROR, c.INT2_AFC_ERROR, c.INT2_AFC_ERROR),
+            dev1=c.DEV_TYPE1_DCP | c.DEV_TYPE1_QC20_TA,
+        )
+        res = hv.negotiate(c.DEV_TYPE1_DCP, c.DEV_TYPE2_HVDCP)
+        self.assertEqual(res, (9000, 1650, "qc20_9v", 9000))
+        self.assertEqual(regs[c.MUIC_AFCCNTL] & 0xC0, c.AFCCTRL_QC20_9V)
+        hv.reset()
+        self.assertEqual(regs[c.MUIC_AFCCNTL] & 0xC0, 0)
+        self.assertIsNone(hv.offer)
+        self.assertFalse(hv.attempted)
+
+    def test_hv_vbus_fails_returns_to_5v(self):
+        regs, _, hv = self._make_muic(vbus_seq=(50,), int2_seq=(0, c.INT2_AFC_ERROR, c.INT2_AFC_ERROR, c.INT2_AFC_ERROR))
+        res = hv.negotiate(c.DEV_TYPE1_DCP, c.DEV_TYPE2_HVDCP)
+        self.assertIsNone(res)
+        self.assertIsNone(hv.offer)
+        self.assertEqual(regs[c.MUIC_AFCCNTL] & 0xC1, 0)
+
+    def test_plain_dcp_or_sdp_never_writes_afc(self):
+        for d1, d2 in ((c.DEV_TYPE1_DCP, 0x00), (c.DEV_TYPE1_SDP, 0x00), (c.DEV_TYPE1_LO_TA | c.DEV_TYPE1_DCP, c.DEV_TYPE2_HVDCP)):
+            _, writes, hv = self._make_muic(dev1=d1, dev2=d2)
+            self.assertIsNone(hv.negotiate(d1, d2))
+            self.assertEqual(writes, [])
+
+
 if __name__ == "__main__":
     unittest.main()

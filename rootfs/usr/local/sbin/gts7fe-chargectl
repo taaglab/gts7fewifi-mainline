@@ -40,6 +40,9 @@ SOURCE_CAP, REQUEST, SINK_CAP = 1, 2, 4
 # Samsung stock limits (live-merged.dtb)
 MAX_INPUT_MA = 3000                      # max_input_current; rp_current_rp3
 RP2_INPUT_MA = 1500                      # rp_current_rp2
+DCP_INPUT_MA = 1800                      # cable-info default_input_current (BC1.2 DCP / U200)
+CDP_INPUT_MA = 1500                      # cable-info current_group_3 (BC1.2 CDP)
+HV_INPUT_MA = 1650                       # cable-info current_group_4/5 (AFC / QC2.0 9 V)
 MAX_CHARGE_MA = 3200                     # max_charging_current
 LOW_MA = 500                             # default USB / unknown
 FLOAT_MV, WARM_FLOAT_MV = 4380, 4150     # chg_float_voltage, high_temp_float
@@ -58,8 +61,19 @@ OTG_FAULT = 0x04                         # STATUS3: boost overcurrent
 VBUS_OK = 0x01                           # STATUS1
 OTG_MIN_SOC = 15.0
 SOC_GRACE_S = 30.0   # a battery level may be this long out of date (just after sleep)
+MUIC_INT2, MUIC_INTMASK2 = 0x02, 0x04
 MUIC_CNTL, MANUAL_SW = 0x05, 0x06
+MUIC_DEV_TYPE1, MUIC_DEV_TYPE2 = 0x07, 0x08
+MUIC_AFCCNTL, MUIC_AFCTXD, MUIC_AFCSTATUS, MUIC_VBUS_VOLTAGE = 0x09, 0x0A, 0x0B, 0x0C
+MUIC_AFC_RXD1, MUIC_REG_VBUS = 0x0E, 0x3B
 BC12_OFF, SW_MANUAL, SW_USB = 0x02, 0x80, 0x09
+DEV_TYPE1_LO_TA, DEV_TYPE1_QC20_TA, DEV_TYPE1_AFC_TA = 0x80, 0x40, 0x20
+DEV_TYPE1_U200, DEV_TYPE1_CDP, DEV_TYPE1_DCP = 0x10, 0x08, 0x04
+DEV_TYPE1_SDP, DEV_TYPE1_DCD_OUT_SDP = 0x02, 0x01
+DEV_TYPE2_HVDCP = 0x40
+INT2_AFC_ERROR, INT2_MULTI_BYTE, INT2_VBUS_UPDATE, INT2_AFC_ACCEPTED = 0x20, 0x08, 0x04, 0x02
+AFCCTRL_ENAFC, AFCCTRL_VBUS_READ, AFCCTRL_QC20_9V = 0x01, 0x08, 0x40
+AFC_TXBYTE_9V_1_65A = 0x46               # 9 V (0x4 << 4) | 1.65 A (0x6)
 ROLE = "/sys/class/usb_role/a600000.usb-role-switch/role"
 POWER_STATE = "/run/s7fe-power/state.json"
 CHARGE_CONFIG = "/etc/gts7fe-power/charge.json"
@@ -167,7 +181,187 @@ class Sink:
         return f"data message {mtype} ignored"
 
 
-def input_limit(cc, offer, pd_pending, since_attach):
+def muic_input_limit(dev1):
+    """Input current limit (mA) from SM5714 MUIC BC1.2 DEVICETYPE1, or 0 if none/SDP."""
+    if dev1 & DEV_TYPE1_LO_TA:
+        return LOW_MA
+    if dev1 & (DEV_TYPE1_DCP | DEV_TYPE1_U200 | DEV_TYPE1_AFC_TA | DEV_TYPE1_QC20_TA):
+        return DCP_INPUT_MA
+    if dev1 & DEV_TYPE1_CDP:
+        return CDP_INPUT_MA
+    if dev1 & (DEV_TYPE1_SDP | DEV_TYPE1_DCD_OUT_SDP):
+        return LOW_MA
+    return 0
+
+
+def muic_charger_name(dev1, hv_kind=None):
+    """Short label for detected MUIC charger type."""
+    if hv_kind:
+        return hv_kind
+    if dev1 & DEV_TYPE1_LO_TA:
+        return "lo_ta"
+    if dev1 & DEV_TYPE1_DCP:
+        return "dcp"
+    if dev1 & DEV_TYPE1_U200:
+        return "u200"
+    if dev1 & DEV_TYPE1_CDP:
+        return "cdp"
+    if dev1 & (DEV_TYPE1_SDP | DEV_TYPE1_DCD_OUT_SDP):
+        return "sdp"
+    return "none"
+
+
+def choose_afc_rx(rx_bytes):
+    """Pick the highest AFC (voltage, current) byte <= 9 V (nibble <= 0x04), or None."""
+    best = None
+    for b in rx_bytes:
+        if b == 0x00:
+            break
+        v_nib = (b >> 4) & 0x0F
+        if v_nib > 0x04:                 # never above 9 V (5 V + 4 V)
+            continue
+        if best is None or (v_nib, b & 0x0F) > ((best >> 4) & 0x0F, best & 0x0F):
+            best = b
+    return best
+
+
+class MuicHv:
+    """SM5714 MUIC AFC / QC 2.0 9 V negotiation for non-PD high-voltage chargers.
+
+    Only runs after PD_WAIT_S with no USB-PD contract, on chargers where the MUIC
+    reports HVDCP (or AFC/QC2.0 TA). Never requests above 9 V and verifies VBUS
+    via the MUIC ADC before raising limits.
+    """
+
+    def __init__(self, mr, mw, sleep=time.sleep):
+        self.mr, self.mw, self.sleep = mr, mw, sleep
+        self.attempted = False
+        self.offer = None                # (9000, HV_INPUT_MA) when verified
+        self.kind = None                 # "afc_9v" | "qc20_9v" | None
+
+    def _set_afc_bit(self, mask, on):
+        val = self.mr(MUIC_AFCCNTL)
+        new = (val | mask) if on else (val & ~mask & 0xFF)
+        if new != val:
+            self.mw(MUIC_AFCCNTL, new)
+
+    def read_vbus_mv(self):
+        """Measure VBUS in mV using SM5714 MUIC ADC (0 if invalid or timeout)."""
+        if not (self.mr(MUIC_REG_VBUS) & 0x04):
+            return 0
+        mask2 = self.mr(MUIC_INTMASK2)
+        if not (mask2 & INT2_VBUS_UPDATE):
+            self.mw(MUIC_INTMASK2, mask2 | INT2_VBUS_UPDATE)
+        self.mr(MUIC_INT2)               # clear stale flags
+        self._set_afc_bit(AFCCTRL_VBUS_READ, True)
+        ok = False
+        for _ in range(5):
+            self.sleep(0.005)
+            if self.mr(MUIC_INT2) & INT2_VBUS_UPDATE:
+                ok = True
+                break
+        self._set_afc_bit(AFCCTRL_VBUS_READ, False)
+        if not ok:
+            return 0
+        return self.mr(MUIC_VBUS_VOLTAGE) * 100
+
+    def _verify_9v(self):
+        for _ in range(5):
+            mv = self.read_vbus_mv()
+            if 7000 <= mv <= 10000:
+                return mv
+            self.sleep(0.1)
+        return 0
+
+    def drop_to_5v(self):
+        """Clear AFC / QC 2.0 control bits so the charger returns to 5 V."""
+        val = self.mr(MUIC_AFCCNTL)
+        if val & (0xC0 | AFCCTRL_ENAFC):
+            self.mw(MUIC_AFCCNTL, val & ~(0xC0 | AFCCTRL_ENAFC) & 0xFF)
+        self.offer = None
+        self.kind = None
+
+    def reset(self):
+        self.drop_to_5v()
+        self.attempted = False
+
+    def is_eligible(self, dev1, dev2):
+        if dev1 & DEV_TYPE1_LO_TA:
+            return False
+        return bool((dev1 & DEV_TYPE1_DCP and dev2 & DEV_TYPE2_HVDCP)
+                    or (dev1 & (DEV_TYPE1_AFC_TA | DEV_TYPE1_QC20_TA)))
+
+    def negotiate(self, dev1, dev2):
+        """Attempt 9 V via AFC then QC 2.0; returns (mv, ma, kind, vbus_mv) or None."""
+        self.attempted = True
+        if not self.is_eligible(dev1, dev2):
+            return None
+        if not (self.mr(MUIC_REG_VBUS) & 0x04):
+            return None
+
+        kind = None
+        # Step 1: Try Samsung AFC 9 V (unless already identified as QC 2.0 only)
+        if not (dev1 & DEV_TYPE1_QC20_TA) or (dev1 & DEV_TYPE1_AFC_TA):
+            self.mr(MUIC_AFCSTATUS)
+            self.mw(MUIC_AFCTXD, AFC_TXBYTE_9V_1_65A)
+            mask2 = self.mr(MUIC_INTMASK2)
+            self.mw(MUIC_INTMASK2, mask2 | 0x3F)
+            self.mr(MUIC_INT2)
+            self._set_afc_bit(AFCCTRL_ENAFC, True)
+            afc_errors = 0
+            accepted = False
+            qc_detected = False
+            for _ in range(10):
+                self.sleep(0.05)
+                irq = self.mr(MUIC_INT2)
+                if irq & INT2_AFC_ACCEPTED:
+                    accepted = True
+                    break
+                if irq & INT2_MULTI_BYTE:
+                    self._set_afc_bit(AFCCTRL_ENAFC, False)
+                    rx = [self.mr(MUIC_AFC_RXD1 + i) for i in range(16)]
+                    pick = choose_afc_rx(rx)
+                    if pick is None or ((pick >> 4) & 0x0F) < 0x04:
+                        break            # no 9 V offer in multi-byte list
+                    self.mw(MUIC_AFCTXD, pick)
+                    self._set_afc_bit(AFCCTRL_ENAFC, True)
+                    continue
+                if irq & INT2_AFC_ERROR:
+                    self.mr(MUIC_AFCSTATUS)
+                    cur_dev1 = self.mr(MUIC_DEV_TYPE1)
+                    if afc_errors >= 2:
+                        if cur_dev1 & DEV_TYPE1_QC20_TA:
+                            qc_detected = True
+                        break
+                    afc_errors += 1
+                    self._set_afc_bit(AFCCTRL_ENAFC, True)
+            self._set_afc_bit(AFCCTRL_ENAFC, False)
+            self.mw(MUIC_INTMASK2, mask2 & 0xC4)
+            if accepted:
+                mv = self._verify_9v()
+                if mv:
+                    self.offer = (9000, HV_INPUT_MA)
+                    self.kind = "afc_9v"
+                    return (9000, HV_INPUT_MA, self.kind, mv)
+            if qc_detected:
+                dev1 |= DEV_TYPE1_QC20_TA
+
+        # Step 2: QC 2.0 9 V (for QC2.0-only chargers or HVDCP fallback after AFC error)
+        if (dev1 & DEV_TYPE1_QC20_TA) or (dev2 & DEV_TYPE2_HVDCP):
+            val = self.mr(MUIC_AFCCNTL)
+            self.mw(MUIC_AFCCNTL, (val & 0x3F) | AFCCTRL_QC20_9V)
+            mv = self._verify_9v()
+            if mv:
+                self.offer = (9000, HV_INPUT_MA)
+                self.kind = "qc20_9v"
+                return (9000, HV_INPUT_MA, self.kind, mv)
+            # VBUS did not rise to 9 V: return cleanly to 5 V
+            self.drop_to_5v()
+
+        return None
+
+
+def input_limit(cc, offer, pd_pending, since_attach, muic_ma=0):
     """Input current limit (mA) wanted, before temperature."""
     if cc & 0x07 != 1:
         return LOW_MA
@@ -175,7 +369,8 @@ def input_limit(cc, offer, pd_pending, since_attach):
         return offer[1]
     if pd_pending or since_attach < PD_WAIT_S:
         return LOW_MA
-    return {0x08: RP2_INPUT_MA, 0x10: MAX_INPUT_MA}.get(cc & 0x18, LOW_MA)
+    rp_ma = {0x08: RP2_INPUT_MA, 0x10: MAX_INPUT_MA}.get(cc & 0x18, LOW_MA)
+    return max(rp_ma, muic_ma)
 
 
 class Thermal:
@@ -636,6 +831,7 @@ def main():
     host_capable = os.path.exists(ROLE)  # absent on kernels without host mode
     if "--safe" in sys.argv:
         apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+        MuicHv(mr, mw).drop_to_5v()
         if host_capable:
             boost_off(cr, cw)
             set_role("device")
@@ -646,6 +842,8 @@ def main():
                                run_name="lib")["read_battery_c"]
     sink, thermal = Sink(port), Thermal()
     policy = ChargePolicy()
+    muic_hv = MuicHv(mr, mw)
+    muic_hv.drop_to_5v()                 # start from a known 5 V MUIC state
 
     def stop(*_):
         raise SystemExit(0)
@@ -691,6 +889,7 @@ def main():
                 apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=not policy.inhibited)
                 want, attach_at = LOW_MA, now
                 sink.reset()
+                muic_hv.reset()
                 port.w(PD_CNTL4, 0x01)
                 print(f"hard reset from source ({hard_resets})", flush=True)
             if ints[3] & RX_DONE:
@@ -698,6 +897,7 @@ def main():
                 if (hdr & 0x1F) == SOURCE_CAP and (hdr >> 12) & 7:
                     apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=not policy.inhibited)    # before any voltage change
                     want = LOW_MA
+                    muic_hv.reset()
                 result = sink.handle(hdr, objs)
                 ready_at = time.monotonic()
                 print(f"rx 0x{hdr:04x} {result}", flush=True)
@@ -720,31 +920,56 @@ def main():
                     if not present:
                         apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=True)
                         sink.reset()
+                        muic_hv.reset()
                         hard_resets, want = 0, LOW_MA
                         port.enable()
                     print(f"{'attached' if present else 'detached'} CC_STATUS=0x{cc:02x}", flush=True)
                 settle_data_role()
                 pending = sink.state in ("wait_accept", "wait_ps_rdy")
-                target = input_limit(cc, sink.offer, pending, now - attach_at) if attached else LOW_MA
+                temp = battery_c()
+                allow_charge, pol_reason = policy.evaluate(soc, full_flag, attached)
+                if not attached:
+                    allow_charge = True  # re-arm ENQ4FET when unplugged (harmless without VBUS)
+                in_host = bool((otg and otg.on) or (hostdata and hostdata.host))
+                dev1 = mr(MUIC_DEV_TYPE1) if (attached and not in_host) else 0
+                dev2 = mr(MUIC_DEV_TYPE2) if (attached and not in_host) else 0
+                if (attached and not in_host and not pending and not sink.offer
+                        and now - attach_at >= PD_WAIT_S):
+                    temp_ok = temp is not None and not thermal.hot and temp >= COLD_C
+                    if not muic_hv.attempted and temp_ok and muic_hv.is_eligible(dev1, dev2):
+                        # Samsung pre_afc_input_current: drop to 500 mA before voltage step
+                        apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=allow_charge)
+                        want = LOW_MA
+                        res = muic_hv.negotiate(dev1, dev2)
+                        ready_at = time.monotonic()
+                        if res:
+                            print(f"muic-hv: {res[2]} verified (vbus {res[3]} mV, limit {res[1]} mA)", flush=True)
+                        else:
+                            print(f"muic-hv: 9 V unavailable (dev1=0x{dev1:02x} dev2=0x{dev2:02x}), staying at 5 V", flush=True)
+                    elif muic_hv.offer and not temp_ok:
+                        apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=allow_charge)
+                        want = LOW_MA
+                        muic_hv.drop_to_5v()
+                        print("muic-hv: dropped to 5 V due to battery temperature", flush=True)
+                eff_offer = sink.offer or muic_hv.offer
+                muic_ma = muic_input_limit(dev1) if (attached and not in_host) else 0
+                target = input_limit(cc, eff_offer, pending, now - attach_at, muic_ma) if attached else LOW_MA
                 if pending:
                     target = LOW_MA
                 if target <= want:
                     want, ready_at = target, now
                 elif now - ready_at >= RAISE_S:
                     want = target
-                temp = battery_c()
                 limits = thermal.limits(temp, want)
-                allow_charge, pol_reason = policy.evaluate(soc, full_flag, attached)
-                if not attached:
-                    allow_charge = True  # re-arm ENQ4FET when unplugged (harmless without VBUS)
                 changed = apply(chg, *limits, allow_charge=allow_charge)
                 enq4fet = bool(cr(CHG_CNTL1) & CHARGE_ENABLE)
-                volts = sink.offer[0] if sink.offer else 5000
-                state = (limits, volts, attached, allow_charge, enq4fet)
+                volts = eff_offer[0] if eff_offer else 5000
+                muic_type = muic_charger_name(dev1, muic_hv.kind) if (attached and not in_host) else "none"
+                state = (limits, volts, attached, allow_charge, enq4fet, muic_type)
                 if state != last:
                     print(f"{volts / 1000:g} V  input {limits[0]} mA  charge {limits[1]} mA  "
                           f"float {limits[2]} mV  enq4fet={int(enq4fet)} ({pol_reason})  "
-                          f"battery {temp if temp is None else round(temp, 1)} C  wrote={changed}",
+                          f"muic={muic_type}  battery {temp if temp is None else round(temp, 1)} C  wrote={changed}",
                           flush=True)
                     last = state
                 vsys_ext = bool(attached and not enq4fet)
@@ -757,6 +982,7 @@ def main():
                         "float_mv": limits[2],
                         "cc_status": cc,
                         "pd_state": sink.state,
+                        "muic_type": muic_type,
                         "temp_c": temp,
                         "time": time.time(),
                         "otg_boost": bool(otg and otg.on),
@@ -789,6 +1015,7 @@ def main():
         if otg and otg.on:
             otg.stop()
         apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
+        muic_hv.drop_to_5v()
         if sink.offer and sink.offer[0] > 5000:
             port.hard_reset()            # return the source to 5 V before leaving
             time.sleep(0.05)

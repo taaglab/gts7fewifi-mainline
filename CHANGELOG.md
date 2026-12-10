@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-09 — USB-A-to-C fast charging (`gts7fe-chargectl` BC1.2 + AFC / QC 2.0)
+
+- **SM5714 MUIC BC1.2 & HV 9 V support (`rootfs/usr/local/sbin/gts7fe-chargectl`):** Added BC1.2
+  charger classification (`DCP`/`U200` 1800 mA, `CDP` 1500 mA, `SDP`/`LO_TA` 500 mA from stock
+  device-tree limits) and 9 V AFC / QC 2.0 negotiation (capped at 9 V, 1650 mA input / 3200 mA
+  charge after MUIC ADC VBUS verification). USB-PD (C-to-C) retains priority; MUIC runs only after
+  `PD_WAIT_S` with no PD contract and not in OTG/host-data mode. Added `muic_type` to
+  `/run/s7fe-charge/state.json`.
+- **Verification (`tests/test_chargectl.py`):** 25/25 unit tests pass (8 new `MuicTests`). Live on
+  SM-T733 over a USB-A-to-C cable: negotiated `afc_9v`, increasing net battery charging power from
+  0.29–0.80 W (+82–229 mA) to +10.20 W (+2724 mA) at 21.6 °C battery thermistor.
+- **Limitations:** plain 5 V non-HVDCP USB-A brick, QC 2.0-only brick, computer SDP port, C-to-C PD
+  replug, and reboot persistence with an A-to-C cable attached are untested.
+
 ## 2026-12-05 (later) — Quick Settings power modes and FurMark investigation
 
 - **`s7fe-power-modes@s7fe.local` GNOME Shell extension:** extends the stock Quick Settings "Power
