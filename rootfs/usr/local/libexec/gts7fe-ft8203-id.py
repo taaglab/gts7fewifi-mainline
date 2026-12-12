@@ -3,6 +3,7 @@
 """Start the FT8203 RAM application and publish diagnostic touch events."""
 
 import ctypes
+import errno
 import fcntl
 import glob
 import hashlib
@@ -230,6 +231,86 @@ def publish(fd: int, previous: dict, current: dict, sequence: int) -> int:
 POWER_STATE = "/run/s7fe-power/state.json"
 CHARGER_MODE_REG = 0x8B  # FTS_REG_CHARGER_MODE_EN: noise handling while USB power is present
 
+PEN_NAME = "Wacom W9021 S Pen"
+INPUT_EVENT = struct.Struct("llHHi")  # struct input_event on 64-bit Linux
+EV_KEY = 1
+PEN_TOOLS = (320, 321)                # BTN_TOOL_PEN, BTN_TOOL_RUBBER
+PEN_COOLDOWN = 0.4                    # keep touch suppressed briefly after pen leaves range
+EVIOCGKEY_96 = 0x80604518             # _IOR('E', 0x18, 96)
+
+
+class PalmRejector:
+    """Suppress touch contacts while the S Pen is in range and briefly after.
+
+    Bridges transient W9021 I2C read hiccups (~50-200 ms) and brief pen lifts
+    between strokes. If a palm is still resting on the screen when the cooldown
+    expires, touch stays suppressed until all contacts lift.
+    """
+
+    def __init__(self, cooldown: float = PEN_COOLDOWN):
+        self.cooldown = cooldown
+        self.active_tools: set[int] = set()
+        self.cooldown_until: float = 0.0
+        self.wait_for_lift: bool = False
+
+    @property
+    def pen_in_range(self) -> bool:
+        return bool(self.active_tools)
+
+    def feed_pen_event(self, etype: int, code: int, value: int, now: float,
+                       has_touch: bool = False) -> bool:
+        """Process one S Pen input_event. Returns True if active touch must drop now."""
+        if etype != EV_KEY or code not in PEN_TOOLS:
+            return False
+        if value:
+            self.active_tools.add(code)
+            if has_touch:
+                self.wait_for_lift = True
+            return True
+        self.active_tools.discard(code)
+        if not self.active_tools:
+            self.cooldown_until = max(self.cooldown_until, now + self.cooldown)
+        return False
+
+    def filter_contacts(self, raw: dict[int, tuple[int, int]], now: float) -> dict[int, tuple[int, int]]:
+        """Return contacts to publish, or {} while palm rejection is active."""
+        if self.active_tools or now < self.cooldown_until:
+            self.wait_for_lift = bool(raw)
+            return {}
+        if self.wait_for_lift:
+            if raw:
+                return {}
+            self.wait_for_lift = False
+        return raw
+
+
+def open_pen() -> tuple[int, str, set[int]] | None:
+    """Find and open the S Pen evdev node non-blocking, reading current tool state."""
+    for path in sorted(glob.glob("/sys/class/input/event*")):
+        try:
+            with open(path + "/device/name") as f:
+                if f.read().strip() != PEN_NAME:
+                    continue
+        except OSError:
+            continue
+        dev = "/dev/input/" + os.path.basename(path)
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            continue
+        active: set[int] = set()
+        try:
+            keys = bytearray(96)
+            fcntl.ioctl(fd, EVIOCGKEY_96, keys)
+            for code in PEN_TOOLS:
+                if keys[code // 8] & (1 << (code % 8)):
+                    active.add(code)
+        except OSError:
+            pass
+        return fd, dev, active
+    return None
+
+
 def usb_power() -> bool | None:
     try:
         with open(POWER_STATE) as f:
@@ -246,29 +327,70 @@ def report_touches(spi: int) -> None:
     except OSError as exc:
         irq = None
         print(f"FT8203 INT gpio{IRQ_LINE} unavailable ({exc}); polling", flush=True)
+    palm = PalmRejector()
+    pen_fd: int | None = None
     previous, sequence, errors = {}, 0, 0
-    charger, charger_checked, last_report = None, 0.0, time.monotonic()
+    charger, periodic_checked, last_report = None, 0.0, time.monotonic()
     print(f"FT8203 diagnostic input ready ({'gpio81 interrupt' if irq is not None else 'polling'})", flush=True)
+
+    def attach_pen() -> None:
+        nonlocal pen_fd
+        if pen_fd is not None:
+            return
+        found = open_pen()
+        if found is None:
+            return
+        pen_fd, dev, active = found
+        palm.active_tools.update(active)
+        print(f"FT8203 palm rejection attached to {dev}", flush=True)
+
+    def drain_pen() -> None:
+        nonlocal pen_fd, previous, sequence
+        if pen_fd is None:
+            return
+        now = time.monotonic()
+        drop = False
+        try:
+            while True:
+                data = os.read(pen_fd, INPUT_EVENT.size * 64)
+                if not data:
+                    break
+                for offset in range(0, len(data), INPUT_EVENT.size):
+                    etype, code, value = INPUT_EVENT.unpack_from(data, offset)[2:]
+                    if palm.feed_pen_event(etype, code, value, now, has_touch=bool(previous)):
+                        drop = True
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                print(f"FT8203 palm rejection detached ({exc})", flush=True)
+                os.close(pen_fd)
+                pen_fd = None
+                palm.active_tools.clear()
+        if drop and previous:
+            sequence = publish(fd, previous, {}, sequence)
+            previous = {}
 
     def read_and_publish() -> None:
         nonlocal previous, sequence, errors
         try:
-            current = contacts(read_register(spi, 0x01, 90))
+            raw = contacts(read_register(spi, 0x01, 90))
         except (ValueError, OSError):
             errors += 1
             if errors >= 3 and previous:
                 sequence = publish(fd, previous, {}, sequence)
                 previous = {}
         else:
+            current = palm.filter_contacts(raw, time.monotonic())
             sequence = publish(fd, previous, current, sequence)
             previous, errors = current, 0
 
     try:
+        attach_pen()
         read_and_publish()  # a report may already be pending
         while True:
             now = time.monotonic()
-            if now - charger_checked >= 2:
-                charger_checked = now
+            if now - periodic_checked >= 2:
+                periodic_checked = now
+                attach_pen()
                 want = usb_power()
                 if want is not None and want != charger:
                     try:
@@ -278,19 +400,29 @@ def report_touches(spi: int) -> None:
                     except (ValueError, OSError) as exc:
                         print(f"FT8203 charger mode write failed: {exc}", flush=True)
             if irq is None:
+                if pen_fd is not None and select.select([pen_fd], [], [], 0)[0]:
+                    drain_pen()
                 read_and_publish()
                 time.sleep(0.016)
                 continue
-            ready, _, _ = select.select([irq], [], [], 0.5)
-            if ready:
+            watch = [irq] if pen_fd is None else [irq, pen_fd]
+            ready, _, _ = select.select(watch, [], [], 0.5)
+            if pen_fd is not None and pen_fd in ready:
+                drain_pen()
+            if irq in ready:
                 os.read(irq, GPIO_EVENT.size * 64)  # drain all queued edges
                 read_and_publish()
                 last_report = time.monotonic()
-            elif previous and time.monotonic() - last_report > 2:
+            elif time.monotonic() - last_report > 2:
                 # A held touch always produces reports; silence means a lost lift.
-                sequence = publish(fd, previous, {}, sequence)
-                previous = {}
+                if previous:
+                    sequence = publish(fd, previous, {}, sequence)
+                    previous = {}
+                if palm.wait_for_lift and not palm.pen_in_range and time.monotonic() >= palm.cooldown_until:
+                    palm.wait_for_lift = False
     finally:
+        if pen_fd is not None:
+            os.close(pen_fd)
         if irq is not None:
             os.close(irq)
         os.close(fd)

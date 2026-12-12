@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Pair the Wacom W9021 S Pen and FT8203 touchscreen into the same libinput
+# device group so libinput enables touch arbitration (palm rejection) whenever
+# the S Pen is in proximity.
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Wacom W9021 S Pen", ENV{LIBINPUT_DEVICE_GROUP}="gts7fe-display-input"
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="FT8203 diagnostic touchscreen", ENV{LIBINPUT_DEVICE_GROUP}="gts7fe-display-input"

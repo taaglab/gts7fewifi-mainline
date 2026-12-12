@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-11 — S Pen palm rejection (`gts7fe-ft8203-id.py` + libinput touch arbitration)
+
+- **Driver-level palm rejection (`rootfs/usr/local/libexec/gts7fe-ft8203-id.py`):** Added
+  `PalmRejector` watching the `Wacom W9021 S Pen` evdev node in the FT8203 `select()` loop
+  (auto-attaches if `gts7fe-spen.service` starts later). Immediately drops and suppresses all
+  FT8203 touch contacts while `BTN_TOOL_PEN` or `BTN_TOOL_RUBBER` is active, holds a 400 ms
+  cooldown after `proximity-out` to bridge transient W9021 QUP I2C DMA hiccups (`prep_slave_sg
+  failed`, ~86 ms) and brief lifts between strokes, and keeps touch suppressed until a resting
+  palm lifts.
+- **libinput device grouping (`rootfs/etc/udev/rules.d/99-s7fe-spen-touch-arbitration.rules`):**
+  Pairs `Wacom W9021 S Pen` and `FT8203 diagnostic touchscreen` into `LIBINPUT_DEVICE_GROUP=gts7fe-display-input`
+  so libinput's native touch arbitration is also active for Wayland compositors.
+- **Verification (`tests/test_ft8203_palm.py`):** 8/8 unit tests pass; live on SM-T733 verified
+  `touch-arbitration: activated` in `libinput debug-events --verbose`, `FT8203 palm rejection
+  attached to /dev/input/event6`, and owner confirmed drawing with hand resting on screen works
+  much better.
+- **Limitations:** reboot persistence, eraser end, and palm-size filtering when a hand lands
+  before the S Pen enters hover range are untested.
+
 ## 2026-12-09 — USB-A-to-C fast charging (`gts7fe-chargectl` BC1.2 + AFC / QC 2.0)
 
 - **SM5714 MUIC BC1.2 & HV 9 V support (`rootfs/usr/local/sbin/gts7fe-chargectl`):** Added BC1.2
