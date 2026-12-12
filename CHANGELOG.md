@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-11 — USB-C PD Hard Reset recovery & unified fast charging (`gts7fe-chargectl`)
+
+- **SM5714 USB-PD Hard Reset & attach hardening (`rootfs/usr/local/sbin/gts7fe-chargectl`):**
+  - On USB-C attach while the daemon is in its low-power 250 ms idle poll, fast PD sources can
+    issue a Hard Reset (`INT4.HRST_RCVD`) if a `Request` is not returned within `tSenderResponse`.
+    Because the SM5714 clears `PD_CNTL1` (`0x38`) to `0x00` on Hard Reset, `after_hard_reset()`
+    now notifies the protocol layer (`PD_CNTL4 = 0x01`), flushes any stale RX buffer
+    (`RX_BUF_ST = 0x10`), re-enables `PD_CNTL1 = 0x08`, and skips stale pre-reset `RX_DONE`
+    interrupts before entering fast polling for the source's fresh `Source_Capabilities`.
+  - Wakes immediately on `INT1_ATTACH` / `INT1_DETACH` and guards `PD_CNTL1` while attached in
+    sink mode so PD negotiation completes cleanly on cold plug-in.
+  - Adds `TX_SOP_ERR` / `TX_DISCARD` handling and `wait_accept` (1.0 s) / `wait_ps_rdy` (1.5 s)
+    timeouts with up to 2 Hard Reset retries; if a non-PD or unresponsive source never establishes
+    a contract, the daemon cleanly releases the pending state so Type-C Rp (up to 3.0 A) and MUIC
+    fallback (AFC 9 V / QC 2.0 9 V / BC1.2 DCP 1.8 A) take over automatically.
+  - Selects the highest-power fixed 9 V or 5 V PD offer within stock SM5714 limits (capped at
+    9 V / 3.0 A input, 3.2 A battery charge).
+- **Verification (`tests/test_chargectl.py`):** 28/28 unit tests pass (3 new `PdRecoveryTests`,
+  and the test runner now resolves `rootfs/usr/local/sbin/gts7fe-chargectl` directly from `tests/`).
+  Verified live on SM-T733 across physical hotplug transitions:
+  - USB-C to USB-C PD hotplug: negotiated `9 V / 2220 mA` PD contract (`+12.95 W` / `+3194 mA`
+    into battery, `PD_CNTL1=0x08`, `CHG_STATUS3=0x00`).
+  - USB-A to USB-C hotplug: negotiated `qc20_9v` (`vbus 8800 mV`, `9 V / 1650 mA` input / `3200 mA`
+    charge, `+9.43 W` / `+2332 mA` into battery), alongside previously verified `afc_9v`.
+
 ## 2026-12-11 — S Pen palm rejection (`gts7fe-ft8203-id.py` + libinput touch arbitration)
 
 - **Driver-level palm rejection (`rootfs/usr/local/libexec/gts7fe-ft8203-id.py`):** Added

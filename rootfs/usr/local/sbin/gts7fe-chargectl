@@ -33,7 +33,8 @@ RX_HEADER, RX_PAYLOAD, RX_BUF, RX_BUF_ST = 0x42, 0x44, 0x5E, 0x5F
 TX_HEADER, TX_PAYLOAD, TX_REQ = 0x60, 0x62, 0x7E
 VBUSCNTL, CHGCNTL2, CHGCNTL4 = 0x15, 0x18, 0x1A
 
-RX_DONE, HRST_RCVD = 0x01, 0x20          # INT4
+INT1_ATTACH, INT1_DETACH = 0x08, 0x10    # INT1
+RX_DONE, TX_SOP_ERR, HRST_RCVD, TX_DISCARD = 0x01, 0x04, 0x20, 0x80  # INT4
 ACCEPT, REJECT, PING, PS_RDY, GET_SINK_CAP, DR_SWAP, WAIT, SOFT_RESET = 3, 4, 5, 6, 8, 9, 12, 13
 SOURCE_CAP, REQUEST, SINK_CAP = 1, 2, 4
 
@@ -79,6 +80,9 @@ POWER_STATE = "/run/s7fe-power/state.json"
 CHARGE_CONFIG = "/etc/gts7fe-power/charge.json"
 
 PD_WAIT_S = 3.0      # after attach, how long to wait for a PD offer before using Rp
+PD_ACCEPT_TIMEOUT_S = 1.0  # USB-PD tSenderResponse is 24-30 ms; 1 s means stalled
+PD_PS_RDY_TIMEOUT_S = 1.5  # USB-PD tPSTransition is 450-550 ms; 1.5 s means stalled
+MAX_PD_RETRIES = 2
 RAISE_S = 0.5        # after PS_RDY / Rp decision, before raising limits
 DEFAULT_CHARGE_CFG = {
     "limit_pct": 80,
@@ -99,14 +103,26 @@ def parse_header(h):
 
 
 def choose_offer(pdos):
-    """(position, mV, mA): the fixed 9 V offer, else fixed 5 V. Never above 9 V."""
-    found = {}
+    """(position, mV, mA): highest-power fixed 9 V or 5 V offer (never above 9 V)."""
+    best = None
     for pos, v in enumerate(pdos, 1):
         if v >> 30 == 0:
             mv = ((v >> 10) & 0x3FF) * 50
             if mv in (5000, 9000):
-                found.setdefault(mv, (pos, mv, min((v & 0x3FF) * 10, MAX_INPUT_MA)))
-    return found.get(9000) or found.get(5000)
+                ma = min((v & 0x3FF) * 10, MAX_INPUT_MA)
+                cand = (mv * ma, mv, pos, ma)
+                if best is None or cand[:2] > best[:2]:
+                    best = cand
+    return (best[2], best[1], best[3]) if best else None
+
+
+def pd_stalled(pd_state, elapsed_s, tx_err=False):
+    """True when a pending USB-PD negotiation has failed or timed out."""
+    if pd_state == "wait_accept":
+        return tx_err or elapsed_s >= PD_ACCEPT_TIMEOUT_S
+    if pd_state == "wait_ps_rdy":
+        return elapsed_s >= PD_PS_RDY_TIMEOUT_S
+    return False
 
 
 def request_object(pos, ma):
@@ -809,10 +825,15 @@ class Port:
         self.w(PD_CNTL1, 0x08)           # PD on
         self.r(INT1, 5)
 
+    def after_hard_reset(self):
+        self.w(PD_CNTL4, 0x01)           # "reset done": protocol layer listens again
+        self.w(RX_BUF_ST, 0x10)          # flush stale RX message from before the Hard Reset
+        self.w(PD_CNTL1, 0x08)           # SM5714 clears PD_CNTL1 on Hard Reset; re-enable PD
+
     def hard_reset(self):
         self.w(PD_CNTL4, 0x04)           # send Hard Reset
         time.sleep(0.1)
-        self.w(PD_CNTL4, 0x01)           # "reset done": protocol layer listens again
+        self.after_hard_reset()
 
 
 def main():
@@ -858,7 +879,7 @@ def main():
     os.nice(-5)
 
     attached, attach_at, ready_at, next_slow = False, 0.0, 0.0, 0.0
-    want, last, hard_resets, temp = LOW_MA, None, 0, None
+    want, last, hard_resets, pd_retries, pending_since, temp = LOW_MA, None, 0, 0, 0.0, None
     apply(chg, LOW_MA, LOW_MA, FLOAT_MV)
     otg = hostdata = None
     if host_capable:
@@ -884,28 +905,57 @@ def main():
             ints = port.r(INT1, 5)
             if otg and otg.on:
                 ints = bytes(5)              # PD is off while we power the port
+            if ints[0] & (INT1_ATTACH | INT1_DETACH):
+                next_slow = 0
             if ints[3] & HRST_RCVD:
                 hard_resets += 1
                 apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=not policy.inhibited)
-                want, attach_at = LOW_MA, now
+                want, attach_at, pending_since = LOW_MA, now, 0.0
                 sink.reset()
                 muic_hv.reset()
-                port.w(PD_CNTL4, 0x01)
+                port.after_hard_reset()
+                next_slow = 0
                 print(f"hard reset from source ({hard_resets})", flush=True)
+                continue                 # skip any stale RX_DONE from before the Hard Reset
             if ints[3] & RX_DONE:
                 hdr, objs = port.receive()
                 if (hdr & 0x1F) == SOURCE_CAP and (hdr >> 12) & 7:
                     apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=not policy.inhibited)    # before any voltage change
                     want = LOW_MA
                     muic_hv.reset()
+                prev_state = sink.state
                 result = sink.handle(hdr, objs)
                 ready_at = time.monotonic()
+                if sink.state in ("wait_accept", "wait_ps_rdy"):
+                    if sink.state != prev_state:
+                        pending_since = ready_at
+                else:
+                    pending_since = 0.0
+                    if sink.state == "contract":
+                        pd_retries = 0
                 print(f"rx 0x{hdr:04x} {result}", flush=True)
                 if sink.data_role != (hostdata.host if hostdata else 0):
                     time.sleep(0.03)     # let our Accept go out before the role changes
                     settle_data_role()
                 next_slow = 0 if sink.state == "contract" else now + 0.2
                 continue
+            tx_err = bool(ints[3] & (TX_SOP_ERR | TX_DISCARD))
+            if sink.state in ("wait_accept", "wait_ps_rdy") and pd_stalled(sink.state, now - pending_since, tx_err):
+                why = "tx error" if tx_err else "timeout"
+                st = sink.state
+                sink.reset()
+                pending_since = 0.0
+                want = LOW_MA
+                in_host = bool((otg and otg.on) or (hostdata and hostdata.host))
+                if attached and not in_host and pd_retries < MAX_PD_RETRIES:
+                    pd_retries += 1
+                    port.enable()
+                    port.hard_reset()
+                    attach_at = time.monotonic()
+                    print(f"pd: {why} in {st}; retry {pd_retries}/{MAX_PD_RETRIES} via hard reset", flush=True)
+                else:
+                    print(f"pd: {why} in {st}; falling back to Type-C Rp / MUIC", flush=True)
+                next_slow = 0
             if now >= next_slow:
                 slow_period = 0.25 if (attached and now - attach_at < 5.0) else 1.0
                 next_slow = now + slow_period
@@ -921,8 +971,12 @@ def main():
                         apply(chg, LOW_MA, LOW_MA, FLOAT_MV, allow_charge=True)
                         sink.reset()
                         muic_hv.reset()
-                        hard_resets, want = 0, LOW_MA
+                        hard_resets, pd_retries, pending_since, want = 0, 0, 0.0, LOW_MA
                         port.enable()
+                    else:
+                        pd_retries = 0
+                        if not (port.r(PD_CNTL1)[0] & 0x08):
+                            port.enable()
                     print(f"{'attached' if present else 'detached'} CC_STATUS=0x{cc:02x}", flush=True)
                 settle_data_role()
                 pending = sink.state in ("wait_accept", "wait_ps_rdy")
@@ -931,6 +985,15 @@ def main():
                 if not attached:
                     allow_charge = True  # re-arm ENQ4FET when unplugged (harmless without VBUS)
                 in_host = bool((otg and otg.on) or (hostdata and hostdata.host))
+                if (attached and not in_host and not sink.offer
+                        and sink.state == "wait_caps" and not (port.r(PD_CNTL1)[0] & 0x08)):
+                    port.enable()
+                    if pd_retries < MAX_PD_RETRIES:
+                        pd_retries += 1
+                        port.hard_reset()
+                        attach_at = time.monotonic()
+                        print(f"pd: PD_CNTL1 was off while attached; re-enabled (retry {pd_retries}/{MAX_PD_RETRIES})",
+                              flush=True)
                 dev1 = mr(MUIC_DEV_TYPE1) if (attached and not in_host) else 0
                 dev2 = mr(MUIC_DEV_TYPE2) if (attached and not in_host) else 0
                 if (attached and not in_host and not pending and not sink.offer

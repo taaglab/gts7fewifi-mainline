@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 import importlib.machinery, importlib.util, pathlib, unittest
 from unittest import mock
-_l = importlib.machinery.SourceFileLoader("c", str(pathlib.Path(__file__).with_name("gts7fe-chargectl")))
+_p = pathlib.Path(__file__).with_name("gts7fe-chargectl")
+if not _p.exists():
+    _p = pathlib.Path(__file__).resolve().parent.parent / "rootfs/usr/local/sbin/gts7fe-chargectl"
+_l = importlib.machinery.SourceFileLoader("c", str(_p))
 c = importlib.util.module_from_spec(importlib.util.spec_from_loader("c", _l)); _l.exec_module(c)
 
 CAPS = [int.from_bytes(bytes.fromhex(h), "little")
@@ -321,6 +324,46 @@ class MuicTests(unittest.TestCase):
             _, writes, hv = self._make_muic(dev1=d1, dev2=d2)
             self.assertIsNone(hv.negotiate(d1, d2))
             self.assertEqual(writes, [])
+
+
+class PdRecoveryTests(unittest.TestCase):
+    def test_choose_offer_highest_power_capped_at_9v(self):
+        pdo = lambda mv, ma: ((mv // 50) << 10) | (ma // 10)
+        # 5 V 3 A (15 W) vs 9 V 2.22 A (20 W) vs 15 V 3 A (ignored) -> 9 V 2.22 A
+        self.assertEqual(c.choose_offer([pdo(5000, 3000), pdo(9000, 2220), pdo(15000, 3000)]),
+                         (2, 9000, 2220))
+        # 5 V 3 A (15 W) vs weak 9 V 1 A (9 W) -> 5 V 3 A
+        self.assertEqual(c.choose_offer([pdo(5000, 3000), pdo(9000, 1000)]),
+                         (1, 5000, 3000))
+        # Equal power (5 V 3 A = 15 W vs 9 V 1.67 A = 15.03 W) -> 9 V
+        self.assertEqual(c.choose_offer([pdo(5000, 3000), pdo(9000, 1670)]),
+                         (2, 9000, 1670))
+
+    def test_pd_stalled_timeouts_and_tx_err(self):
+        self.assertFalse(c.pd_stalled("wait_caps", 10.0, tx_err=True))
+        self.assertFalse(c.pd_stalled("contract", 10.0, tx_err=True))
+        self.assertFalse(c.pd_stalled("wait_accept", 0.5, tx_err=False))
+        self.assertTrue(c.pd_stalled("wait_accept", 0.01, tx_err=True))
+        self.assertTrue(c.pd_stalled("wait_accept", c.PD_ACCEPT_TIMEOUT_S, tx_err=False))
+        self.assertFalse(c.pd_stalled("wait_ps_rdy", 0.5, tx_err=True))
+        self.assertTrue(c.pd_stalled("wait_ps_rdy", c.PD_PS_RDY_TIMEOUT_S, tx_err=False))
+
+    def test_after_hard_reset_flushes_rx_and_reenables_pd(self):
+        writes = []
+
+        class FakePort(c.Port):
+            def __init__(self):
+                pass
+
+            def w(self, reg, *data):
+                writes.append((reg, data))
+
+        FakePort().after_hard_reset()
+        self.assertEqual(writes, [
+            (c.PD_CNTL4, (0x01,)),
+            (c.RX_BUF_ST, (0x10,)),
+            (c.PD_CNTL1, (0x08,)),
+        ])
 
 
 if __name__ == "__main__":
